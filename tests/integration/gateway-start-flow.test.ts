@@ -15,8 +15,62 @@ const shared = vi.hoisted(() => ({
     dwClientConfig: undefined as any,
 }));
 
+const PROXY_ENV_KEYS = [
+    'HTTP_PROXY',
+    'HTTPS_PROXY',
+    'ALL_PROXY',
+    'http_proxy',
+    'https_proxy',
+    'all_proxy',
+] as const;
+
+const originalProxyEnv = Object.fromEntries(
+    PROXY_ENV_KEYS.map((key) => [key, process.env[key]]),
+) as Record<(typeof PROXY_ENV_KEYS)[number], string | undefined>;
+
 vi.mock('openclaw/plugin-sdk/core', () => ({
     buildChannelConfigSchema: vi.fn((schema: unknown) => schema),
+    jsonResult: vi.fn((payload: unknown) => payload),
+}));
+
+vi.mock('openclaw/plugin-sdk/param-readers', () => ({
+    readStringParam: vi.fn(),
+}));
+
+vi.mock('openclaw/plugin-sdk/tool-send', () => ({
+    extractToolSend: vi.fn(() => null),
+}));
+
+vi.mock('openclaw/plugin-sdk/command-auth', () => ({
+    maybeResolveTextAlias: vi.fn(() => null),
+    resolveNativeCommandSessionTargets: vi.fn(() => []),
+}));
+
+vi.mock('openclaw/plugin-sdk/setup', () => ({
+    DEFAULT_ACCOUNT_ID: 'default',
+    formatDocsLink: vi.fn((url: string) => url),
+    normalizeAccountId: vi.fn((value: string) => value.trim()),
+}));
+
+vi.mock('openclaw/plugin-sdk/reply-runtime', () => ({
+    isAbortRequestText: vi.fn(() => false),
+}));
+
+vi.mock('openclaw/plugin-sdk/runtime-store', () => ({
+    createPluginRuntimeStore: vi.fn((errorMessage: string) => {
+        let runtime: unknown;
+        return {
+            setRuntime(next: unknown) {
+                runtime = next;
+            },
+            getRuntime() {
+                if (!runtime) {
+                    throw new Error(errorMessage);
+                }
+                return runtime;
+            },
+        };
+    }),
 }));
 
 vi.mock('dingtalk-stream', () => ({
@@ -130,6 +184,15 @@ describe('gateway.startAccount lifecycle', () => {
         shared.clientConnectMock.mockReset();
         shared.clientDisconnectMock.mockReset();
         shared.dwClientConfig = undefined;
+
+        for (const key of PROXY_ENV_KEYS) {
+            const value = originalProxyEnv[key];
+            if (value === undefined) {
+                delete process.env[key];
+            } else {
+                process.env[key] = value;
+            }
+        }
 
         shared.connectMock.mockResolvedValue(undefined);
         shared.waitForStopMock.mockResolvedValue(undefined);
@@ -250,5 +313,39 @@ describe('gateway.startAccount lifecycle', () => {
         expect(shared.clientGetEndpointMock).toHaveBeenCalledTimes(1);
         expect(ctx.log.error).toHaveBeenCalledWith(expect.stringContaining('[DingTalk][ConnectionError][connect.websocket]'));
         expect(ctx.log.error).toHaveBeenCalledWith(expect.stringContaining('wss-open-connection.dingtalk.com'));
+    });
+
+    it('isolates proxy env changes to DingTalk connect and restores them afterwards', async () => {
+        const controller = new AbortController();
+        const { ctx } = createStartContext(controller.signal);
+        ctx.account.config = {
+            clientId: 'ding_id',
+            clientSecret: 'ding_secret',
+            useConnectionManager: false,
+        } as any;
+
+        process.env.HTTP_PROXY = 'http://proxy.example:8080';
+        process.env.HTTPS_PROXY = 'http://proxy.example:8443';
+        process.env.ALL_PROXY = 'socks5://proxy.example:1080';
+
+        shared.clientGetEndpointMock.mockImplementation(async () => {
+            expect(process.env.HTTP_PROXY).toBeUndefined();
+            expect(process.env.HTTPS_PROXY).toBeUndefined();
+            expect(process.env.ALL_PROXY).toBeUndefined();
+        });
+        shared.clientConnectMock.mockImplementation(async () => {
+            expect(process.env.HTTP_PROXY).toBeUndefined();
+            expect(process.env.HTTPS_PROXY).toBeUndefined();
+            expect(process.env.ALL_PROXY).toBeUndefined();
+            controller.abort();
+        });
+
+        await startGatewayAccount(ctx as any);
+
+        expect(process.env.HTTP_PROXY).toBe('http://proxy.example:8080');
+        expect(process.env.HTTPS_PROXY).toBe('http://proxy.example:8443');
+        expect(process.env.ALL_PROXY).toBe('socks5://proxy.example:1080');
+        expect(ctx.log.info).toHaveBeenCalledWith(expect.stringContaining('Temporarily cleared stream proxy env keys for connect()'));
+        expect(ctx.log.info).toHaveBeenCalledWith(expect.stringContaining('Restored proxy env keys after stream connect()'));
     });
 });

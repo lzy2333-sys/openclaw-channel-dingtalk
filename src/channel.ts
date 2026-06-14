@@ -1,8 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { DWClient, TOPIC_CARD, TOPIC_ROBOT } from "dingtalk-stream";
 import type { ChannelMessageActionAdapter } from "openclaw/plugin-sdk/channel-contract";
-import { buildChannelConfigSchema, type OpenClawConfig } from "openclaw/plugin-sdk/core";
-import { jsonResult } from "openclaw/plugin-sdk/telegram-core";
+import { buildChannelConfigSchema, jsonResult, type OpenClawConfig } from "openclaw/plugin-sdk/core";
 import { readStringParam } from "openclaw/plugin-sdk/param-readers";
 import { extractToolSend } from "openclaw/plugin-sdk/tool-send";
 import { getAccessToken } from "./auth";
@@ -39,10 +38,12 @@ import { dingtalkSetupAdapter, dingtalkSetupWizard } from "./onboarding.js";
 import { resolveOriginalPeerId, preloadPeerIdsFromSessions } from "./peer-id-registry";
 import { getDingTalkRuntime } from "./runtime";
 import {
+  resendLatestMediaAsAttachmentOnly,
   sendMessage,
   sendProactiveMedia,
   sendProactiveTextOrMarkdown,
   sendBySession,
+  sendStrictMediaOnlyFallback,
   uploadMedia,
 } from "./send-service";
 import {
@@ -59,6 +60,7 @@ import type {
   DingTalkChannelPlugin,
   ResolvedAccount,
   StreamClientFactory,
+  Logger,
 } from "./types";
 import { ConnectionState } from "./types";
 import {
@@ -76,7 +78,27 @@ type InstrumentedDWClient = {
   _connect?: () => Promise<unknown>;
   config?: Record<string, unknown> & { endpoint?: { endpoint?: string } | string };
   dw_url?: string;
+  __openclawSocketBound?: boolean;
 };
+
+const PROXY_ENV_KEYS = [
+  "HTTP_PROXY",
+  "HTTPS_PROXY",
+  "ALL_PROXY",
+  "http_proxy",
+  "https_proxy",
+  "all_proxy",
+];
+
+let streamProxyEnvDisableDepth = 0;
+let streamProxyEnvSnapshot: Partial<Record<(typeof PROXY_ENV_KEYS)[number], string | undefined>> | undefined;
+
+function maskClientId(value: string): string {
+  if (!value || value.length <= 10) {
+    return "***";
+  }
+  return `${value.slice(0, 6)}...${value.slice(-4)}`;
+}
 
 function attachConnectionErrorContext(
   err: unknown,
@@ -143,6 +165,96 @@ function instrumentConnectionStages(client: DWClient): void {
       throw err;
     }
   };
+}
+
+function temporarilyDisableProxyEnvForStream(log?: { debug?: (msg: string) => void; info?: (msg: string) => void }): () => void {
+  streamProxyEnvDisableDepth += 1;
+
+  if (streamProxyEnvDisableDepth === 1) {
+    const snapshot: Partial<Record<(typeof PROXY_ENV_KEYS)[number], string | undefined>> = {};
+    const changed: string[] = [];
+    for (const key of PROXY_ENV_KEYS) {
+      snapshot[key] = process.env[key];
+      if (process.env[key] !== undefined) {
+        changed.push(key);
+        delete process.env[key];
+      }
+    }
+    streamProxyEnvSnapshot = snapshot;
+    if (changed.length > 0) {
+      log?.info?.(
+        `[DingTalk] Temporarily cleared stream proxy env keys for connect(): ${changed.join(", ")}`,
+      );
+    }
+  } else {
+    log?.debug?.(
+      `[DingTalk] Stream proxy bypass reused by concurrent connect() depth=${streamProxyEnvDisableDepth}`,
+    );
+  }
+
+  let restored = false;
+  return () => {
+    if (restored) {
+      return;
+    }
+    restored = true;
+    streamProxyEnvDisableDepth = Math.max(0, streamProxyEnvDisableDepth - 1);
+    if (streamProxyEnvDisableDepth > 0) {
+      return;
+    }
+
+    const snapshot = streamProxyEnvSnapshot;
+    streamProxyEnvSnapshot = undefined;
+    if (!snapshot) {
+      return;
+    }
+
+    const restoredKeys: string[] = [];
+    for (const key of PROXY_ENV_KEYS) {
+      const originalValue = snapshot[key];
+      if (originalValue === undefined) {
+        delete process.env[key];
+        continue;
+      }
+      process.env[key] = originalValue;
+      restoredKeys.push(key);
+    }
+
+    if (restoredKeys.length > 0) {
+      log?.info?.(
+        `[DingTalk] Restored proxy env keys after stream connect(): ${restoredKeys.join(", ")}`,
+      );
+    }
+  };
+}
+
+function bindStreamSocketDiagnostics(params: {
+  client: DWClient;
+  accountId: string;
+  log?: Logger;
+}): void {
+  const instrumented = params.client as unknown as InstrumentedDWClient & { socket?: any; connected?: boolean; registered?: boolean };
+  const socket = instrumented.socket;
+  if (!socket || instrumented.__openclawSocketBound) {
+    return;
+  }
+  instrumented.__openclawSocketBound = true;
+  socket.on("open", () => {
+    params.log?.info?.(
+      `[${params.accountId}] DingTalk Stream websocket open connected=${String((params.client as any).connected)} registered=${String((params.client as any).registered)}`,
+    );
+  });
+  socket.on("close", (code: number, reason: string | Buffer) => {
+    instrumented.__openclawSocketBound = false;
+    params.log?.warn?.(
+      `[${params.accountId}] DingTalk Stream websocket close code=${code} reason=${typeof reason === "string" ? reason : String(reason || "")} connected=${String((params.client as any).connected)} registered=${String((params.client as any).registered)}`,
+    );
+  });
+  socket.on("error", (err: Error) => {
+    params.log?.warn?.(
+      `[${params.accountId}] DingTalk Stream websocket error: ${err?.message || String(err)}`,
+    );
+  });
 }
 
 const INFLIGHT_TTL_MS = 5 * 60 * 1000; // 5 min safety net for hung handlers
@@ -214,7 +326,7 @@ function readBooleanLikeParam(params: Record<string, unknown>, key: string): boo
 }
 
 function describeDingTalkMessageTool(cfg: OpenClawConfig): {
-  actions: readonly ["send"] | readonly [];
+  actions: readonly ["send", "resendLatestMediaAsAttachmentOnly"] | readonly [];
   capabilities: readonly ["cards"] | readonly [];
   schema: null;
 } {
@@ -227,7 +339,7 @@ function describeDingTalkMessageTool(cfg: OpenClawConfig): {
     config.messageType === "card" ||
     (config.accounts && Object.values(config.accounts).some((a) => a?.messageType === "card"));
   return {
-    actions: ["send"] as const,
+    actions: ["send", "resendLatestMediaAsAttachmentOnly"] as const,
     capabilities: hasCardMode ? (["cards"] as const) : [],
     schema: null,
   };
@@ -235,11 +347,54 @@ function describeDingTalkMessageTool(cfg: OpenClawConfig): {
 
 const dingtalkMessageActions: ChannelMessageActionAdapter = {
   describeMessageTool: ({ cfg }) => describeDingTalkMessageTool(cfg),
-  supportsAction: ({ action }) => action === "send",
+  supportsAction: ({ action }) => action === "send" || action === "resendLatestMediaAsAttachmentOnly",
   extractToolSend: ({ args }) => extractToolSend(args, "sendMessage"),
   handleAction: async ({ action, params, cfg, accountId, dryRun, mediaLocalRoots }) => {
-    if (action !== "send") {
+    if (action !== "send" && action !== "resendLatestMediaAsAttachmentOnly") {
       throw new Error(`Action ${action} is not supported for provider dingtalk.`);
+    }
+
+    const log = getLogger();
+    const config = getConfig(cfg, accountId ?? undefined);
+    let storePath: string | undefined;
+    try {
+      const rt = getDingTalkRuntime();
+      storePath = rt.channel.session.resolveStorePath(cfg.session?.store, {
+        agentId: accountId ?? undefined,
+      });
+    } catch {
+      storePath = undefined;
+    }
+
+    if (action === "resendLatestMediaAsAttachmentOnly") {
+      const to = readStringParam(params, "to", { required: false });
+
+      if (dryRun) {
+        return jsonResult({
+          ok: true,
+          dryRun: true,
+          to: to?.trim() || null,
+          resendMode: "strict_media_only_fallback",
+        });
+      }
+
+      const resendResult = await resendLatestMediaAsAttachmentOnly(config, {
+        accountId: accountId ?? undefined,
+        target: to?.trim() || undefined,
+        storePath,
+        log,
+      });
+      if (!resendResult.ok) {
+        throw new Error(resendResult.error || "resendLatestMediaAsAttachmentOnly failed");
+      }
+
+      return jsonResult({
+        ok: true,
+        to: to?.trim() || null,
+        resendMode: "strict_media_only_fallback",
+        messageId: resendResult.messageId ?? null,
+        result: resendResult.data ?? null,
+      });
     }
 
     const to = readStringParam(params, "to", { required: true });
@@ -275,9 +430,6 @@ const dingtalkMessageActions: ChannelMessageActionAdapter = {
         asVoice,
       });
     }
-
-    const log = getLogger();
-    const config = getConfig(cfg, accountId ?? undefined);
 
     if (hasMedia && mediaInput) {
       let preparedMedia;
@@ -369,11 +521,14 @@ export const dingtalkPlugin: DingTalkChannelPlugin = {
   config: {
     listAccountIds: (cfg: OpenClawConfig): string[] => {
       const config = getConfig(cfg);
-      return config.accounts && Object.keys(config.accounts).length > 0
-        ? Object.keys(config.accounts)
-        : isConfigured(cfg)
-          ? ["default"]
-          : [];
+      const accountIds: string[] = [];
+      if (isConfigured(cfg)) {
+        accountIds.push("default");
+      }
+      if (config.accounts && Object.keys(config.accounts).length > 0) {
+        accountIds.push(...Object.keys(config.accounts));
+      }
+      return accountIds;
     },
     resolveAccount: (cfg: OpenClawConfig, accountId?: string | null) => {
       const config = getConfig(cfg);
@@ -596,6 +751,24 @@ export const dingtalkPlugin: DingTalkChannelPlugin = {
         );
 
         if (result.ok) {
+          if (mediaType === "video") {
+            try {
+              await sendStrictMediaOnlyFallback(config, to, actualMediaPath, mediaType, {
+                accountId,
+                storePath,
+                conversationId: to,
+                mediaLocalRoots,
+                log: effectiveLog,
+                visibleVerified: false,
+              });
+            } catch (fallbackErr: any) {
+              effectiveLog?.warn?.(
+                `[DingTalk] strict media-only fallback failed after normal video send: ${
+                  fallbackErr?.message || "unknown error"
+                }`,
+              );
+            }
+          }
           const data = result.data;
           const messageId = String(
             result.messageId || data?.processQueryKey || data?.messageId || randomUUID(),
@@ -624,6 +797,34 @@ export const dingtalkPlugin: DingTalkChannelPlugin = {
       } finally {
         await preparedMedia?.cleanup?.();
       }
+    },
+    resendLatestMediaAsAttachmentOnly: async ({ cfg, to, accountId, log }: any) => {
+      const config = getConfig(cfg, accountId);
+      let storePath: string | undefined;
+      try {
+        const rt = getDingTalkRuntime();
+        storePath = rt.channel.session.resolveStorePath(cfg.session?.store, {
+          agentId: accountId,
+        });
+      } catch {
+        storePath = undefined;
+      }
+      const result = await resendLatestMediaAsAttachmentOnly(config, {
+        accountId,
+        target: typeof to === "string" && to.trim() ? to.trim() : undefined,
+        storePath,
+        log: getLogger(accountId) || log,
+      });
+      if (!result.ok) {
+        throw new Error(result.error || "resendLatestMediaAsAttachmentOnly failed");
+      }
+      return {
+        channel: "dingtalk",
+        messageId: String(result.messageId || randomUUID()),
+        meta: result.data
+          ? { data: result.data as unknown as Record<string, unknown> }
+          : undefined,
+      };
     },
   },
   gateway: {
@@ -706,6 +907,37 @@ export const dingtalkPlugin: DingTalkChannelPlugin = {
 
         instrumentConnectionStages(c);
 
+        const instrumented = c as any;
+        const originalGetEndpoint = instrumented.getEndpoint?.bind(instrumented);
+        if (typeof originalGetEndpoint === "function") {
+          instrumented.getEndpoint = async () => {
+            const result = await originalGetEndpoint();
+            pluginLog?.info?.(
+              `[${account.accountId}] DingTalk Stream getEndpoint succeeded clientId=${maskClientId(config.clientId)}`,
+            );
+            return result;
+          };
+        }
+
+        const originalConnect = c.connect.bind(c);
+        c.connect = async () => {
+          const restoreProxyEnv = temporarilyDisableProxyEnvForStream(pluginLog);
+          try {
+            const result = await originalConnect();
+            bindStreamSocketDiagnostics({
+              client: c,
+              accountId: account.accountId,
+              log: pluginLog,
+            });
+            pluginLog?.info?.(
+              `[${account.accountId}] DingTalk Stream connect() returned connected=${String((c as any).connected)} registered=${String((c as any).registered)} callbackTopic=${TOPIC_ROBOT}`,
+            );
+            return result;
+          } finally {
+            restoreProxyEnv();
+          }
+        };
+
         (c as any).config.autoReconnect = !useConnectionManager;
 
         c.registerCallbackListener(TOPIC_ROBOT, async (res: any) => {
@@ -719,6 +951,9 @@ export const dingtalkPlugin: DingTalkChannelPlugin = {
             try {
               c.socketCallBackResponse(messageId, { success: true });
               stats.acked += 1;
+              pluginLog?.debug?.(
+                `[${account.accountId}] DingTalk callback ACK sent topic=${TOPIC_ROBOT} messageId=${messageId}`,
+              );
             } catch (ackError: any) {
               pluginLog?.warn?.(
                 `[${account.accountId}] Failed to acknowledge callback ${messageId}: ${ackError.message}`,
@@ -727,6 +962,9 @@ export const dingtalkPlugin: DingTalkChannelPlugin = {
           };
           try {
             const data = JSON.parse(res.data) as DingTalkInboundMessage;
+            pluginLog?.info?.(
+              `[${account.accountId}] DingTalk callback received topic=${res.headers?.topic || TOPIC_ROBOT} messageId=${messageId || data.msgId || "-"} connected=${String((c as any).connected)} registered=${String((c as any).registered)}`,
+            );
             // Record the latest inbound callback arrival for status/UI projection.
             // This intentionally tracks "message reached the plugin callback" rather
             // than "message passed dedup and completed processing".

@@ -1,4 +1,6 @@
 import * as path from "node:path";
+import * as os from "node:os";
+import { promises as fsPromises } from "node:fs";
 import axios from "./http-client";
 import { getAccessToken } from "./auth";
 import {
@@ -7,7 +9,12 @@ import {
 } from "./card-service";
 import { resolveRobotCode, stripTargetPrefix } from "./config";
 import { getLogger } from "./logger-context";
-import { getVoiceDurationMs, uploadMedia as uploadMediaUtil } from "./media-utils";
+import {
+  getVoiceDurationMs,
+  prepareOutboundMediaAttachment,
+  resolveOutboundMediaDir,
+  uploadMedia as uploadMediaUtil,
+} from "./media-utils";
 import { convertMarkdownTablesToPlainText, detectMarkdownAndExtractTitle } from "./message-utils";
 import {
   DEFAULT_MESSAGE_CONTEXT_TTL_DAYS,
@@ -23,6 +30,7 @@ import {
 } from "./proactive-risk-registry";
 import { formatDingTalkErrorPayloadLog, getProxyBypassOption } from "./utils";
 import type { UploadMediaResult } from "./media-utils";
+import type { PreparedOutboundMediaAttachment } from "./media-utils";
 import type {
   AICardInstance,
   AxiosResponse,
@@ -118,6 +126,81 @@ function extractOutboundDeliveryMetadata(payload: unknown): {
   const outTrackId = firstTrimmedString(data.outTrackId, tracking?.outTrackId);
   const cardInstanceId = firstTrimmedString(data.cardInstanceId, tracking?.cardInstanceId);
   return { messageId, processQueryKey, outTrackId, cardInstanceId };
+}
+
+interface LatestMediaAttachmentRecord {
+  accountId: string;
+  conversationId: string;
+  target: string;
+  mediaType: "image" | "voice" | "video" | "file";
+  sourcePath: string;
+  outboundPath: string;
+  sizeBytes: number;
+  sha256: string;
+  mimeType: string;
+  recordedAt: number;
+}
+
+function resolveLatestMediaAttachmentRecordPath(storePath?: string): string {
+  if (storePath) {
+    return path.join(path.dirname(storePath), "dingtalk-latest-media-attachment.json");
+  }
+  return path.join(os.homedir(), ".openclaw", "dingtalk-latest-media-attachment.json");
+}
+
+async function persistLatestMediaAttachmentRecord(
+  record: LatestMediaAttachmentRecord,
+  storePath?: string,
+): Promise<void> {
+  const recordPath = resolveLatestMediaAttachmentRecordPath(storePath);
+  await fsPromises.mkdir(path.dirname(recordPath), { recursive: true });
+  await fsPromises.writeFile(recordPath, JSON.stringify(record, null, 2));
+}
+
+async function readLatestMediaAttachmentRecord(
+  storePath?: string,
+): Promise<LatestMediaAttachmentRecord | null> {
+  try {
+    const raw = await fsPromises.readFile(resolveLatestMediaAttachmentRecordPath(storePath), "utf8");
+    return JSON.parse(raw) as LatestMediaAttachmentRecord;
+  } catch (err: unknown) {
+    const code = typeof err === "object" && err !== null && "code" in err ? err.code : undefined;
+    if (code === "ENOENT") {
+      return null;
+    }
+    throw err;
+  }
+}
+
+export function shouldTriggerStrictMediaOnlyFallback(params: {
+  deliverySucceeded: boolean;
+  visibleVerified?: boolean;
+}): boolean {
+  return params.deliverySucceeded && params.visibleVerified !== true;
+}
+
+function logMediaDelivery(params: {
+  log?: Logger;
+  media: PreparedOutboundMediaAttachment;
+  deliverySucceeded: boolean;
+  sendMode: "normal_media" | "strict_media_only_fallback";
+  responsePayload?: unknown;
+}): void {
+  const delivery = extractOutboundDeliveryMetadata(params.responsePayload);
+  params.log?.info?.(
+    `[DingTalk][MediaDelivery] ${JSON.stringify({
+      sourcePath: params.media.sourcePath,
+      outboundPath: params.media.outboundPath,
+      sizeBytes: params.media.sizeBytes,
+      sha256: params.media.sha256,
+      deliverySucceeded: params.deliverySucceeded,
+      messageId: delivery.messageId,
+      processQueryKey: delivery.processQueryKey,
+      outTrackId: delivery.outTrackId,
+      cardInstanceId: delivery.cardInstanceId,
+      sendMode: params.sendMode,
+    })}`,
+  );
 }
 
 function persistOutboundMessageContext(params: {
@@ -388,16 +471,32 @@ export async function sendProactiveMedia(
   target: string,
   mediaPath: string,
   mediaType: "image" | "voice" | "video" | "file",
-  options: SendMessageOptions & { accountId?: string } = {},
+  options: SendMessageOptions & {
+    accountId?: string;
+    preparedMedia?: PreparedOutboundMediaAttachment;
+  } = {},
 ): Promise<{ ok: boolean; error?: string; data?: any; messageId?: string }> {
   const log = options.log || getLogger();
+  const preparedMedia =
+    options.preparedMedia
+    ?? await prepareOutboundMediaAttachment(mediaPath, mediaType, {
+      mediaLocalRoots: options.mediaLocalRoots,
+      outboundDir: resolveOutboundMediaDir(),
+    });
+  const sendMode = options.sendMode || "normal_media";
 
   try {
     // Upload first, then send by media_id.
-    const uploadResult = await uploadMedia(config, mediaPath, mediaType, log, {
+    const uploadResult = await uploadMedia(config, preparedMedia.outboundPath, mediaType, log, {
       mediaLocalRoots: options.mediaLocalRoots,
     });
     if (!uploadResult) {
+      logMediaDelivery({
+        log,
+        media: preparedMedia,
+        deliverySucceeded: false,
+        sendMode,
+      });
       return { ok: false, error: "Failed to upload media" };
     }
     const { mediaId, buffer } = uploadResult;
@@ -421,13 +520,13 @@ export async function sendProactiveMedia(
       msgParam = JSON.stringify({ photoURL: mediaId });
     } else if (mediaType === "voice") {
       msgKey = "sampleAudio";
-      const durationMs = await getVoiceDurationMs(mediaPath, mediaType, log, { preReadBuffer: buffer });
+      const durationMs = await getVoiceDurationMs(preparedMedia.outboundPath, mediaType, log, { preReadBuffer: buffer });
       msgParam = JSON.stringify({ mediaId, duration: String(durationMs) });
     } else {
       // sampleVideo requires picMediaId; fallback to sampleFile for broader compatibility.
-      const filename = path.basename(mediaPath);
+      const filename = path.basename(preparedMedia.outboundPath);
       const defaultExt = mediaType === "video" ? "mp4" : "file";
-      const ext = path.extname(mediaPath).slice(1) || defaultExt;
+      const ext = path.extname(preparedMedia.outboundPath).slice(1) || defaultExt;
       msgKey = "sampleFile";
       msgParam = JSON.stringify({ mediaId, fileName: filename, fileType: ext });
     }
@@ -461,11 +560,30 @@ export async function sendProactiveMedia(
 
     const delivery = extractOutboundDeliveryMetadata(result.data);
     const messageId = delivery.messageId || delivery.processQueryKey || delivery.outTrackId;
+    logMediaDelivery({
+      log,
+      media: preparedMedia,
+      deliverySucceeded: true,
+      sendMode,
+      responsePayload: result.data,
+    });
+    await persistLatestMediaAttachmentRecord({
+      accountId: options.accountId || "default",
+      conversationId: options.conversationId || resolvedTarget,
+      target,
+      mediaType,
+      sourcePath: preparedMedia.sourcePath,
+      outboundPath: preparedMedia.outboundPath,
+      sizeBytes: preparedMedia.sizeBytes,
+      sha256: preparedMedia.sha256,
+      mimeType: preparedMedia.mimeType,
+      recordedAt: Date.now(),
+    }, options.storePath);
     persistOutboundMessageContext({
       storePath: options.storePath,
       accountId: options.accountId,
       conversationId: options.conversationId || resolvedTarget,
-      text: `[media:${mediaType}] ${mediaPath}`,
+      text: `[media:${mediaType}] ${preparedMedia.outboundPath}`,
       messageType: "outbound-proactive-media",
       quotedRef: options.quotedRef,
       log,
@@ -478,6 +596,13 @@ export async function sendProactiveMedia(
     });
     return { ok: true, data: result.data, messageId };
   } catch (err: any) {
+    logMediaDelivery({
+      log,
+      media: preparedMedia,
+      deliverySucceeded: false,
+      sendMode,
+      responsePayload: err?.response?.data,
+    });
     log?.error?.(`[DingTalk] Failed to send proactive media: ${err.message}`);
     const normalizedTarget = resolveOriginalPeerId(stripTargetPrefix(target).targetId);
     const proactiveRisk = options.accountId
@@ -544,14 +669,23 @@ export async function sendBySession(
   config: DingTalkConfig,
   sessionWebhook: string,
   text: string,
-  options: SendMessageOptions = {},
+  options: SendMessageOptions & {
+    preparedMedia?: PreparedOutboundMediaAttachment;
+  } = {},
 ): Promise<AxiosResponse> {
   const token = await getAccessToken(config, options.log);
   const log = options.log || getLogger();
 
   // Session webhook supports native media messages; prefer that when media info is available.
   if (options.mediaPath && options.mediaType) {
-    const uploadResult = await uploadMedia(config, options.mediaPath, options.mediaType, log, {
+    const preparedMedia =
+      options.preparedMedia
+      ?? await prepareOutboundMediaAttachment(options.mediaPath, options.mediaType, {
+        mediaLocalRoots: options.mediaLocalRoots,
+        outboundDir: resolveOutboundMediaDir(),
+      });
+    const sendMode = options.sendMode || "normal_media";
+    const uploadResult = await uploadMedia(config, preparedMedia.outboundPath, options.mediaType, log, {
       mediaLocalRoots: options.mediaLocalRoots,
     });
     if (uploadResult) {
@@ -561,10 +695,10 @@ export async function sendBySession(
       if (options.mediaType === "image") {
         body = { msgtype: "image", image: { media_id: mediaId } };
       } else if (options.mediaType === "voice") {
-        const durationMs = await getVoiceDurationMs(options.mediaPath, options.mediaType, log, { preReadBuffer: buffer });
+        const durationMs = await getVoiceDurationMs(preparedMedia.outboundPath, options.mediaType, log, { preReadBuffer: buffer });
         body = { msgtype: "voice", voice: { media_id: mediaId, duration: String(durationMs) } };
       } else if (options.mediaType === "video") {
-        body = { msgtype: "video", video: { media_id: mediaId } };
+        body = { msgtype: "file", file: { media_id: mediaId } };
       } else if (options.mediaType === "file") {
         body = { msgtype: "file", file: { media_id: mediaId } };
       }
@@ -577,9 +711,34 @@ export async function sendBySession(
           headers: { "x-acs-dingtalk-access-token": token, "Content-Type": "application/json" },
           ...getProxyBypassOption(config),
         });
+        logMediaDelivery({
+          log,
+          media: preparedMedia,
+          deliverySucceeded: true,
+          sendMode,
+          responsePayload: result.data,
+        });
+        await persistLatestMediaAttachmentRecord({
+          accountId: options.accountId || "default",
+          conversationId: options.conversationId || sessionWebhook,
+          target: options.conversationId || sessionWebhook,
+          mediaType: options.mediaType,
+          sourcePath: preparedMedia.sourcePath,
+          outboundPath: preparedMedia.outboundPath,
+          sizeBytes: preparedMedia.sizeBytes,
+          sha256: preparedMedia.sha256,
+          mimeType: preparedMedia.mimeType,
+          recordedAt: Date.now(),
+        }, options.storePath);
         return result.data;
       }
     } else {
+      logMediaDelivery({
+        log,
+        media: preparedMedia,
+        deliverySucceeded: false,
+        sendMode,
+      });
       const mediaHint = options.mediaUrl || options.mediaPath || options.filePath || "(媒体发送失败)";
       text = `${text}\n\n📎 媒体发送失败，兜底链接/路径：${mediaHint}`.trim();
       log?.warn?.("[DingTalk] Media upload failed, falling back to text description");
@@ -627,6 +786,78 @@ export async function sendBySession(
     lastResult = result.data;
   }
   return lastResult;
+}
+
+export async function sendStrictMediaOnlyFallback(
+  config: DingTalkConfig,
+  target: string,
+  mediaPath: string,
+  mediaType: "image" | "voice" | "video" | "file",
+  options: SendMessageOptions & {
+    accountId?: string;
+    preparedMedia?: PreparedOutboundMediaAttachment;
+    sessionWebhook?: string;
+  } = {},
+): Promise<{ ok: boolean; error?: string; data?: AxiosResponse; messageId?: string }> {
+  const preparedMedia =
+    options.preparedMedia
+    ?? await prepareOutboundMediaAttachment(mediaPath, mediaType, {
+      mediaLocalRoots: options.mediaLocalRoots,
+      outboundDir: resolveOutboundMediaDir(),
+    });
+
+  if (options.sessionWebhook) {
+    const data = await sendBySession(config, options.sessionWebhook, "", {
+      ...options,
+      mediaPath: preparedMedia.outboundPath,
+      mediaType,
+      preparedMedia,
+      sendMode: "strict_media_only_fallback",
+      useMarkdown: false,
+    });
+    const delivery = extractOutboundDeliveryMetadata(data);
+    return {
+      ok: true,
+      data,
+      messageId: delivery.messageId || delivery.processQueryKey || delivery.outTrackId,
+    };
+  }
+
+  return sendProactiveMedia(config, target, preparedMedia.outboundPath, mediaType, {
+    ...options,
+    preparedMedia,
+    sendMode: "strict_media_only_fallback",
+    visibleVerified: false,
+  });
+}
+
+export async function resendLatestMediaAsAttachmentOnly(
+  config: DingTalkConfig,
+  options: {
+    accountId?: string;
+    storePath?: string;
+    target?: string;
+    conversationId?: string;
+    log?: Logger;
+  } = {},
+): Promise<{ ok: boolean; error?: string; data?: AxiosResponse; messageId?: string }> {
+  const record = await readLatestMediaAttachmentRecord(options.storePath);
+  if (!record) {
+    return { ok: false, error: "No latest DingTalk media attachment record was found." };
+  }
+
+  const target = options.target || options.conversationId || record.target || record.conversationId;
+  if (!target) {
+    return { ok: false, error: "Latest DingTalk media attachment record is missing target information." };
+  }
+
+  return sendStrictMediaOnlyFallback(config, target, record.outboundPath, record.mediaType, {
+    accountId: options.accountId || record.accountId,
+    conversationId: options.conversationId || record.conversationId,
+    storePath: options.storePath,
+    log: options.log,
+    visibleVerified: false,
+  });
 }
 
 export async function sendMessage(

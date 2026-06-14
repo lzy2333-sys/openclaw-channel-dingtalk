@@ -201,38 +201,73 @@ export class ConnectionManager {
   }
 
   private async waitForSocketOpen(clientAny: any): Promise<void> {
-    const socket = clientAny.socket;
-    if (!socket) {
-      throw new Error("Socket unavailable after connect");
-    }
-
-    if (socket.readyState === 1 || clientAny.connected) {
-      return;
-    }
-
     const defaultOpenTimeout = 10_000;
     const openTimeout = this.reconnectDeadline !== undefined
       ? Math.min(defaultOpenTimeout, Math.max(1000, this.reconnectDeadline - Date.now()))
       : defaultOpenTimeout;
+    const deadline = Date.now() + openTimeout;
 
-    await new Promise<void>((resolve, reject) => {
-      const timeout = setTimeout(() => {
-        cleanup();
-        reject(new Error("Socket open timeout"));
-      }, openTimeout);
-      const cleanup = () => {
-        clearTimeout(timeout);
-        socket.removeListener("open", onOpen);
-        socket.removeListener("error", onError);
-        socket.removeListener("close", onClose);
-      };
-      const onOpen = () => { cleanup(); resolve(); };
-      const onError = (err: Error) => { cleanup(); reject(err); };
-      const onClose = () => { cleanup(); reject(new Error("Socket closed before open")); };
-      socket.once("open", onOpen);
-      socket.once("error", onError);
-      socket.once("close", onClose);
-    });
+    while (Date.now() < deadline) {
+      if (this.stopped) {
+        throw new Error("Connection manager stopped while waiting for socket readiness");
+      }
+
+      const socket = clientAny.socket;
+      if (clientAny.connected === true) {
+        return;
+      }
+
+      if (!socket) {
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        continue;
+      }
+
+      if (socket.readyState === 1) {
+        return;
+      }
+
+      const remaining = Math.max(100, deadline - Date.now());
+      try {
+        await new Promise<void>((resolve, reject) => {
+          const timeout = setTimeout(() => {
+            cleanup();
+            resolve();
+          }, Math.min(500, remaining));
+          const cleanup = () => {
+            clearTimeout(timeout);
+            socket.removeListener("open", onOpen);
+            socket.removeListener("error", onError);
+            socket.removeListener("close", onClose);
+          };
+          const onOpen = () => {
+            cleanup();
+            resolve();
+          };
+          const onError = (err: Error) => {
+            cleanup();
+            reject(err);
+          };
+          const onClose = () => {
+            cleanup();
+            reject(new Error("Socket closed before open"));
+          };
+          socket.once("open", onOpen);
+          socket.once("error", onError);
+          socket.once("close", onClose);
+        });
+      } catch (err) {
+        if (clientAny.connected === true) {
+          return;
+        }
+        throw err;
+      }
+    }
+
+    if (clientAny.connected === true) {
+      return;
+    }
+
+    throw new Error("Socket readiness timeout after connect");
   }
 
   /**
