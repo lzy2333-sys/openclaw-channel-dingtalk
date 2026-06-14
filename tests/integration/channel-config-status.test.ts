@@ -12,6 +12,75 @@ vi.mock("openclaw/plugin-sdk/core", () => ({
   buildChannelConfigSchema: vi.fn((schema: unknown) => schema),
 }));
 
+vi.mock("openclaw/plugin-sdk/runtime-store", () => ({
+  createPluginRuntimeStore: vi.fn((errorMessage: string) => {
+    let runtime: unknown;
+    return {
+      setRuntime(next: unknown) {
+        runtime = next;
+      },
+      getRuntime() {
+        if (!runtime) {
+          throw new Error(errorMessage);
+        }
+        return runtime;
+      },
+    };
+  }),
+}));
+
+vi.mock("openclaw/plugin-sdk/telegram-core", () => ({
+  jsonResult: vi.fn((payload: unknown) => payload),
+}));
+
+vi.mock("openclaw/plugin-sdk/param-readers", () => ({
+  readStringParam: vi.fn(
+    (
+      params: Record<string, unknown>,
+      key: string,
+      opts?: { required?: boolean; allowEmpty?: boolean; trim?: boolean },
+    ) => {
+      const value = params?.[key];
+      if (typeof value !== "string") {
+        if (opts?.required) {
+          throw new Error(`${key} is required`);
+        }
+        return undefined;
+      }
+      const normalized = opts?.trim === false ? value : value.trim();
+      if (!opts?.allowEmpty && opts?.required && normalized.length === 0) {
+        throw new Error(`${key} is required`);
+      }
+      if (!opts?.allowEmpty && normalized.length === 0) {
+        return undefined;
+      }
+      return normalized;
+    },
+  ),
+}));
+
+vi.mock("openclaw/plugin-sdk/tool-send", () => ({
+  extractToolSend: vi.fn((args: Record<string, unknown>) => {
+    const to = typeof args.to === "string" ? args.to.trim() : "";
+    return to ? { to } : null;
+  }),
+}));
+
+vi.mock("openclaw/plugin-sdk/command-auth", () => ({
+  maybeResolveTextAlias: vi.fn(() => null),
+  resolveNativeCommandSessionTargets: vi.fn(() => []),
+}));
+
+vi.mock("openclaw/plugin-sdk/setup", () => ({
+  DEFAULT_ACCOUNT_ID: "default",
+  formatDocsLink: vi.fn((url: string) => url),
+  normalizeAccountId: vi.fn((value: string) => value.trim()),
+}));
+
+vi.mock("openclaw/plugin-sdk/reply-runtime", () => ({
+  isAbortRequestText: vi.fn(() => false),
+}));
+
 vi.mock("dingtalk-stream", () => ({
   TOPIC_CARD: "TOPIC_CARD",
   DWClient: vi.fn(),
@@ -52,6 +121,9 @@ describe("channel config + status helpers", () => {
     const cfg = {
       channels: {
         dingtalk: {
+          clientId: "default-id",
+          clientSecret: "default-sec",
+          name: "Team Bot",
           accounts: {
             main: { clientId: "id1", clientSecret: "sec1", enabled: true, name: "Main" },
             backup: { clientId: "id2", clientSecret: "sec2", enabled: false },
@@ -63,9 +135,13 @@ describe("channel config + status helpers", () => {
     const ids = plugin.config.listAccountIds(cfg);
     const account = plugin.config.resolveAccount(cfg, "main");
 
-    expect(ids).toEqual(["main", "backup"]);
+    expect(ids).toEqual(["default", "main", "backup"]);
+    const defaultAccount = plugin.config.resolveAccount(cfg, "default");
     expect(account.accountId).toBe("main");
     expect(account.configured).toBe(true);
+    expect(defaultAccount.accountId).toBe("default");
+    expect(defaultAccount.configured).toBe(true);
+    expect(plugin.config.describeAccount(defaultAccount).name).toBe("Team Bot");
     expect(plugin.config.describeAccount(account).name).toBe("Main");
   });
 

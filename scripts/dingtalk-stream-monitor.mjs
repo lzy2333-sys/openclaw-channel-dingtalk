@@ -3,6 +3,15 @@
 import { DWClient, TOPIC_ROBOT } from "dingtalk-stream";
 import { getCliValue, loadEnvFile, parseArgs } from "./monitor-env.mjs";
 
+const PROXY_ENV_KEYS = [
+  "HTTP_PROXY",
+  "HTTPS_PROXY",
+  "ALL_PROXY",
+  "http_proxy",
+  "https_proxy",
+  "all_proxy",
+];
+
 function mask(value) {
   if (!value || value.length <= 8) {
     return "***";
@@ -43,6 +52,15 @@ function createState(startMs) {
 function logLine(level, message, extra) {
   const payload = extra ? ` ${JSON.stringify(extra)}` : "";
   console.log(`${nowIso()} ${level} ${message}${payload}`);
+}
+
+function disableProxyEnvForThisProcess() {
+  const summary = {};
+  for (const key of PROXY_ENV_KEYS) {
+    summary[key] = process.env[key] ? "set" : "unset";
+    delete process.env[key];
+  }
+  return summary;
 }
 
 async function probeApi(state) {
@@ -118,6 +136,7 @@ async function main() {
   const args = parseArgs(process.argv.slice(2));
   const clientId = args.clientId;
   const clientSecret = args.clientSecret;
+  const proxyEnvBeforeBypass = disableProxyEnvForThisProcess();
 
   if (!clientId || !clientSecret) {
     console.error(
@@ -136,6 +155,8 @@ async function main() {
     durationSec: args.durationSec,
     summaryEverySec: args.summaryEverySec,
     probeEverySec: args.probeEverySec,
+    proxyBypass: true,
+    proxyEnvBeforeBypass,
   });
 
   const client = new DWClient({

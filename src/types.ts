@@ -393,6 +393,10 @@ export interface SendMessageOptions {
   forceMarkdown?: boolean;
   /** Allowed local roots for sandbox/container media path resolution. */
   mediaLocalRoots?: string[];
+  /** Marks the media delivery path for attachment visibility diagnostics. */
+  sendMode?: "normal_media" | "strict_media_only_fallback";
+  /** Whether client-side visibility has been independently verified. */
+  visibleVerified?: boolean;
 }
 
 export interface DingTalkTrackingMetadata {

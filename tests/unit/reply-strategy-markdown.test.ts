@@ -232,6 +232,30 @@ describe("reply-strategy-markdown", () => {
         expect(sendMessageMock).not.toHaveBeenCalled();
     });
 
+    it("extracts MEDIA directives from text and sends them as attachments", async () => {
+        const events: string[] = [];
+        const deliverMedia = vi.fn(async (urls: string[]) => {
+            events.push(`media:${urls.join(",")}`);
+        });
+        sendMessageMock.mockImplementation(async (_config, _to, text) => {
+            events.push(`text:${String(text ?? "")}`);
+            return { ok: true };
+        });
+
+        const strategy = createMarkdownReplyStrategy(buildCtx({ deliverMedia }));
+
+        await strategy.deliver({
+            text: "先看视频\nMEDIA:/tmp/douyin_hook.mp4",
+            mediaUrls: [],
+            kind: "final",
+        });
+
+        expect(events).toEqual([
+            "media:/tmp/douyin_hook.mp4",
+            "text:先看视频",
+        ]);
+    });
+
     it("finalize and abort are no-ops", async () => {
         const strategy = createMarkdownReplyStrategy(buildCtx());
 

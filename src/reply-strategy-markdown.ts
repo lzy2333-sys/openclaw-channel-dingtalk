@@ -7,6 +7,7 @@
  */
 
 import type { DeliverPayload, ReplyOptions, ReplyStrategy, ReplyStrategyContext } from "./reply-strategy";
+import { extractMediaDirectives } from "./reply-media-directives";
 import { sendMessage } from "./send-service";
 
 const EMPTY_FINAL_FALLBACK_TEXT = "✅ Done";
@@ -59,6 +60,8 @@ export function createMarkdownReplyStrategy(
   let activeAnswerText = "";
   let lastSentAnswerText = "";
   let sentVisibleContent = false;
+  let pendingFinalMediaUrls: string[] = [];
+  let pendingFinalMediaCaption = "";
 
   const sendMarkdownSegment = async (text: string): Promise<void> => {
     if (!text.trim()) {
@@ -118,13 +121,26 @@ export function createMarkdownReplyStrategy(
     },
 
     async deliver(payload: DeliverPayload): Promise<void> {
-      if (payload.mediaUrls.length > 0) {
-        await ctx.deliverMedia(payload.mediaUrls);
+      const extracted = extractMediaDirectives(payload.text);
+      const mediaUrls = [...payload.mediaUrls, ...extracted.mediaUrls];
+
+      if (payload.kind === "final" && mediaUrls.length > 0) {
+        pendingFinalMediaUrls = [...new Set([...pendingFinalMediaUrls, ...mediaUrls])];
+        pendingFinalMediaCaption = typeof extracted.text === "string" ? extracted.text : "";
+        if (pendingFinalMediaCaption.length > 0) {
+          activeAnswerText = pendingFinalMediaCaption;
+          finalText = pendingFinalMediaCaption;
+        }
+        return;
+      }
+
+      if (mediaUrls.length > 0) {
+        await ctx.deliverMedia(mediaUrls);
         sentVisibleContent = true;
       }
 
       if (payload.kind === "tool") {
-        const text = typeof payload.text === "string" ? payload.text : "";
+        const text = typeof extracted.text === "string" ? extracted.text : "";
         if (!text.trim()) {
           return;
         }
@@ -134,13 +150,23 @@ export function createMarkdownReplyStrategy(
 
       if (
         (payload.kind === "block" || payload.kind === "final")
-        && typeof payload.text === "string"
+        && typeof extracted.text === "string"
       ) {
-        await emitAnswerSuffix(payload.text);
+        await emitAnswerSuffix(extracted.text);
       }
     },
 
     async finalize(): Promise<void> {
+      if (pendingFinalMediaUrls.length > 0) {
+        if (pendingFinalMediaCaption.trim()) {
+          await sendMarkdownSegment(pendingFinalMediaCaption);
+        }
+        await ctx.deliverMedia(pendingFinalMediaUrls);
+        sentVisibleContent = true;
+        pendingFinalMediaUrls = [];
+        return;
+      }
+
       if (sentVisibleContent) {
         return;
       }

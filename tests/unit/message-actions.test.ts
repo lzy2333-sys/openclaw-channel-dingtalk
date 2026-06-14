@@ -2,10 +2,10 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('openclaw/plugin-sdk/core', () => ({
     buildChannelConfigSchema: vi.fn((schema: unknown) => schema),
+    jsonResult: vi.fn((payload: unknown) => payload),
 }));
 
-vi.mock('openclaw/plugin-sdk/telegram-core', () => ({
-    jsonResult: vi.fn((payload: unknown) => payload),
+vi.mock('openclaw/plugin-sdk/param-readers', () => ({
     readStringParam: vi.fn((params: Record<string, unknown>, key: string, opts?: { required?: boolean; allowEmpty?: boolean; trim?: boolean }) => {
         const raw = params[key];
         if (raw == null) {
@@ -31,6 +31,38 @@ vi.mock('openclaw/plugin-sdk/telegram-core', () => ({
     }),
 }));
 
+vi.mock('openclaw/plugin-sdk/runtime-store', () => ({
+    createPluginRuntimeStore: vi.fn((errorMessage: string) => {
+        let runtime: unknown;
+        return {
+            setRuntime(next: unknown) {
+                runtime = next;
+            },
+            getRuntime() {
+                if (!runtime) {
+                    throw new Error(errorMessage);
+                }
+                return runtime;
+            },
+        };
+    }),
+}));
+
+vi.mock('openclaw/plugin-sdk/command-auth', () => ({
+    maybeResolveTextAlias: vi.fn(() => null),
+    resolveNativeCommandSessionTargets: vi.fn(() => []),
+}));
+
+vi.mock('openclaw/plugin-sdk/setup', () => ({
+    DEFAULT_ACCOUNT_ID: 'default',
+    formatDocsLink: vi.fn((url: string) => url),
+    normalizeAccountId: vi.fn((value: string) => value.trim()),
+}));
+
+vi.mock('openclaw/plugin-sdk/reply-runtime', () => ({
+    isAbortRequestText: vi.fn(() => false),
+}));
+
 vi.mock('openclaw/plugin-sdk/tool-send', () => ({
     extractToolSend: vi.fn((args: Record<string, unknown>) => {
         const target = args.to;
@@ -44,6 +76,9 @@ vi.mock('openclaw/plugin-sdk/tool-send', () => ({
 const { sendMessageMock, sendProactiveMediaMock } = vi.hoisted(() => ({
     sendMessageMock: vi.fn(),
     sendProactiveMediaMock: vi.fn(),
+}));
+const { resendLatestMediaAsAttachmentOnlyMock } = vi.hoisted(() => ({
+    resendLatestMediaAsAttachmentOnlyMock: vi.fn(),
 }));
 
 const { prepareMediaInputMock } = vi.hoisted(() => ({
@@ -59,6 +94,7 @@ vi.mock('dingtalk-stream', () => ({
 vi.mock('../../src/send-service', async () => ({
     sendMessage: sendMessageMock,
     sendProactiveMedia: sendProactiveMediaMock,
+    resendLatestMediaAsAttachmentOnly: resendLatestMediaAsAttachmentOnlyMock,
     sendBySession: vi.fn(),
     uploadMedia: vi.fn(),
 }));
@@ -82,6 +118,7 @@ describe('dingtalkPlugin.actions.send', () => {
     beforeEach(() => {
         sendMessageMock.mockReset();
         sendProactiveMediaMock.mockReset();
+        resendLatestMediaAsAttachmentOnlyMock.mockReset();
         prepareMediaInputMock.mockReset();
         prepareMediaInputMock.mockImplementation(async (input: string) => ({ path: input }));
     });
@@ -128,9 +165,43 @@ describe('dingtalkPlugin.actions.send', () => {
                 cfg: cardCfg as any,
             } as any),
         ).toEqual({
-            actions: ['send'],
+            actions: ['send', 'resendLatestMediaAsAttachmentOnly'],
             capabilities: ['cards'],
             schema: null,
+        });
+    });
+
+    it('supports resendLatestMediaAsAttachmentOnly action', async () => {
+        resendLatestMediaAsAttachmentOnlyMock.mockResolvedValueOnce({
+            ok: true,
+            messageId: 'resend_1',
+            data: { messageId: 'resend_1' },
+        });
+
+        const result = await dingtalkPlugin.actions?.handleAction?.({
+            channel: 'dingtalk',
+            action: 'resendLatestMediaAsAttachmentOnly',
+            cfg: cfg as any,
+            params: {
+                to: 'cidA1B2C3',
+            },
+            accountId: 'default',
+            dryRun: false,
+        } as any);
+
+        expect(resendLatestMediaAsAttachmentOnlyMock).toHaveBeenCalledWith(
+            expect.any(Object),
+            expect.objectContaining({
+                accountId: 'default',
+                target: 'cidA1B2C3',
+            }),
+        );
+        expect(result).toEqual({
+            ok: true,
+            to: 'cidA1B2C3',
+            resendMode: 'strict_media_only_fallback',
+            messageId: 'resend_1',
+            result: { messageId: 'resend_1' },
         });
     });
 

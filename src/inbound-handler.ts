@@ -44,7 +44,7 @@ import { downloadGroupFile, getUnionIdByStaffId, resolveQuotedFile } from "./mes
 import { createReplyStrategy } from "./reply-strategy";
 import type { DeliverPayload } from "./reply-strategy";
 import { getDingTalkRuntime } from "./runtime";
-import { sendBySession, sendMessage, sendProactiveMedia } from "./send-service";
+import { sendBySession, sendMessage, sendProactiveMedia, sendStrictMediaOnlyFallback } from "./send-service";
 import { acquireSessionLock } from "./session-lock";
 import {
   clearSessionPeerOverride,
@@ -1418,7 +1418,53 @@ export async function handleDingTalkMessage(params: HandleDingTalkMessageParams)
           asVoice: false,
         });
         if (sessionWebhook) {
-          const sendResult = await sendMessage(dingtalkConfig, to, "", {
+          // Video/file attachments are more reliably rendered in DingTalk when sent
+          // through the proactive media API. Fall back to session-webhook delivery
+          // if proactive send is unavailable for the current target.
+          const shouldPreferProactiveMedia = outMediaType === "video";
+
+          if (shouldPreferProactiveMedia) {
+            const proactiveResult = await sendProactiveMedia(
+              dingtalkConfig,
+              to,
+              actualMediaPath,
+              outMediaType,
+              {
+                accountId,
+                log,
+                storePath: accountStorePath,
+                conversationId: groupId,
+                quotedRef: replyQuotedRef,
+              },
+            );
+            if (proactiveResult.ok) {
+              if (outMediaType === "video") {
+                await sendStrictMediaOnlyFallback(
+                  dingtalkConfig,
+                  to,
+                  actualMediaPath,
+                  outMediaType,
+                  {
+                    accountId,
+                    log,
+                    storePath: accountStorePath,
+                    conversationId: groupId,
+                    quotedRef: replyQuotedRef,
+                    sessionWebhook,
+                    visibleVerified: false,
+                  },
+                );
+              }
+              continue;
+            }
+
+            log?.warn?.(
+              `[DingTalk] Proactive media reply failed for ${outMediaType}, falling back to session webhook: ` +
+              `${proactiveResult.error || "unknown error"}`,
+            );
+          }
+
+          const sessionSendResult = await sendMessage(dingtalkConfig, to, "", {
             sessionWebhook,
             mediaPath: actualMediaPath,
             mediaType: outMediaType,
@@ -1428,8 +1474,25 @@ export async function handleDingTalkMessage(params: HandleDingTalkMessageParams)
             conversationId: groupId,
             quotedRef: replyQuotedRef,
           });
-          if (!sendResult.ok) {
-            throw new Error(sendResult.error || "Media reply send failed");
+          if (!sessionSendResult.ok) {
+            throw new Error(sessionSendResult.error || "Media reply send failed");
+          }
+          if (outMediaType === "video") {
+            await sendStrictMediaOnlyFallback(
+              dingtalkConfig,
+              to,
+              actualMediaPath,
+              outMediaType,
+              {
+                accountId,
+                log,
+                storePath: accountStorePath,
+                conversationId: groupId,
+                quotedRef: replyQuotedRef,
+                sessionWebhook,
+                visibleVerified: false,
+              },
+            );
           }
         } else {
           const sendResult = await sendProactiveMedia(
@@ -1447,6 +1510,22 @@ export async function handleDingTalkMessage(params: HandleDingTalkMessageParams)
           );
           if (!sendResult.ok) {
             throw new Error(sendResult.error || "Media reply send failed");
+          }
+          if (outMediaType === "video") {
+            await sendStrictMediaOnlyFallback(
+              dingtalkConfig,
+              to,
+              actualMediaPath,
+              outMediaType,
+              {
+                accountId,
+                log,
+                storePath: accountStorePath,
+                conversationId: groupId,
+                quotedRef: replyQuotedRef,
+                visibleVerified: false,
+              },
+            );
           }
         }
       } finally {

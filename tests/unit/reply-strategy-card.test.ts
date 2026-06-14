@@ -474,6 +474,21 @@ describe("reply-strategy-card", () => {
             expect(sendMessageMock).not.toHaveBeenCalled();
         });
 
+        it("deliver(final) extracts MEDIA directives from text and sends them as attachments", async () => {
+            const deliverMedia = vi.fn();
+            const card = makeCard();
+            const strategy = createCardReplyStrategy(buildCtx(card, { deliverMedia }));
+
+            await strategy.deliver({
+                text: "看附件\nMEDIA:/tmp/douyin_hook.mp4",
+                mediaUrls: [],
+                kind: "final",
+            });
+
+            expect(deliverMedia).toHaveBeenCalledWith(["/tmp/douyin_hook.mp4"]);
+            expect(strategy.getFinalText()).toBe("看附件");
+        });
+
         it("deliver(block) with explicit reasoning metadata respects off-mode buffering before final", async () => {
             const card = makeCard();
             const strategy = createCardReplyStrategy(buildCtx(card, {

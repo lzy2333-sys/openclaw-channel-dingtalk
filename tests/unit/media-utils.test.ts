@@ -4,7 +4,14 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import axios from 'axios';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { detectMediaTypeFromExtension, getVoiceDurationMs, prepareMediaInput, uploadMedia } from '../../src/media-utils';
+import {
+    detectMediaTypeFromExtension,
+    getVoiceDurationMs,
+    prepareMediaInput,
+    prepareOutboundMediaAttachment,
+    resolveOutboundMediaDir,
+    uploadMedia,
+} from '../../src/media-utils';
 
 const mockLoadWebMedia = vi.fn();
 vi.mock('../../src/runtime', () => ({
@@ -98,6 +105,37 @@ describe('media-utils', () => {
         expect(result?.buffer).toEqual(Buffer.from('hello world'));
         expect(mockedAxiosPost).toHaveBeenCalledTimes(1);
         expect(mockedAxiosPost.mock.calls[0]?.[0]).toContain('access_token=token_abc&type=file');
+
+        fs.rmSync(path.dirname(mediaPath), { recursive: true, force: true });
+    });
+
+    it('prepareOutboundMediaAttachment fails clearly when the source file does not exist', async () => {
+        await expect(
+            prepareOutboundMediaAttachment('/tmp/does-not-exist-video.mp4', 'video'),
+        ).rejects.toThrow(/not found|no such file|returned no data/i);
+    });
+
+    it('prepareOutboundMediaAttachment blocks zero-byte files', async () => {
+        const mediaPath = createTempFileWithExt(Buffer.alloc(0), '.mp4');
+
+        await expect(
+            prepareOutboundMediaAttachment(mediaPath, 'video'),
+        ).rejects.toThrow(/empty/i);
+
+        fs.rmSync(path.dirname(mediaPath), { recursive: true, force: true });
+    });
+
+    it('prepareOutboundMediaAttachment copies mp4 into outbound and preserves size plus sha256', async () => {
+        const mediaPath = createTempFileWithExt(Buffer.from('video-payload'), '.mp4');
+
+        const prepared = await prepareOutboundMediaAttachment(mediaPath, 'video');
+
+        expect(prepared.sourcePath).toBe(mediaPath);
+        expect(prepared.outboundPath).toContain(resolveOutboundMediaDir());
+        expect(fs.existsSync(prepared.outboundPath)).toBe(true);
+        expect(prepared.sizeBytes).toBe(Buffer.byteLength('video-payload'));
+        expect(fs.statSync(prepared.outboundPath).size).toBe(prepared.sizeBytes);
+        expect(prepared.sha256).toHaveLength(64);
 
         fs.rmSync(path.dirname(mediaPath), { recursive: true, force: true });
     });
@@ -310,6 +348,24 @@ describe('media-utils', () => {
                     entry.includes('message=file invalid')
             )
         ).toBe(true);
+
+        fs.rmSync(path.dirname(mediaPath), { recursive: true, force: true });
+    });
+
+    it('uploads mp4 using file type for DingTalk compatibility', async () => {
+        const mediaPath = createTempFileWithExt(Buffer.from('video-data'), '.mp4');
+        mockedAxiosPost.mockResolvedValueOnce({ data: { errcode: 0, media_id: 'media_video_file_1' } } as any);
+
+        const result = await uploadMedia(
+            { clientId: 'id', clientSecret: 'sec' } as any,
+            mediaPath,
+            'video',
+            vi.fn().mockResolvedValue('token_abc'),
+        );
+
+        expect(result?.mediaId).toBe('media_video_file_1');
+        const req = mockedAxiosPost.mock.calls[0]?.[0] as string;
+        expect(req).toContain('type=file');
 
         fs.rmSync(path.dirname(mediaPath), { recursive: true, force: true });
     });

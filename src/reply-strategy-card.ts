@@ -18,6 +18,7 @@ import {
 } from "./card/card-streaming-mode";
 import { createCardDraftController } from "./card-draft-controller";
 import { attachCardRunController } from "./card/card-run-registry";
+import { extractMediaDirectives } from "./reply-media-directives";
 import type { DeliverPayload, ReplyOptions, ReplyStrategy, ReplyStrategyContext } from "./reply-strategy";
 import { sendBySession, sendMessage } from "./send-service";
 import type { AICardInstance } from "./types";
@@ -244,10 +245,12 @@ export function createCardReplyStrategy(
       if (isLifecycleSealed()) {
         return;
       }
-      const textToSend = payload.text;
+      const extracted = extractMediaDirectives(payload.text);
+      const textToSend = extracted.text;
+      const mediaUrls = [...payload.mediaUrls, ...extracted.mediaUrls];
 
       // Empty-payload guard — card final is an exception (e.g. file-only response).
-      if ((typeof textToSend !== "string" || textToSend.length === 0) && payload.mediaUrls.length === 0) {
+      if ((typeof textToSend !== "string" || textToSend.length === 0) && mediaUrls.length === 0) {
         if (payload.kind !== "final") {
           return;
         }
@@ -264,12 +267,12 @@ export function createCardReplyStrategy(
         log?.info?.(
           `[DingTalk][Finalize] deliver(final) received — cardState=${card.state} ` +
           `textLen=${typeof textToSend === "string" ? textToSend.length : "null"} ` +
-          `mediaUrls=${payload.mediaUrls.length} ` +
+          `mediaUrls=${mediaUrls.length} ` +
           `lastAnswer="${(controller.getLastAnswerContent() ?? "").slice(0, 80)}" ` +
           `lastContent="${(controller.getLastContent() ?? "").slice(0, 80)}"`,
         );
-        if (payload.mediaUrls.length > 0) {
-          await ctx.deliverMedia(payload.mediaUrls);
+        if (mediaUrls.length > 0) {
+          await ctx.deliverMedia(mediaUrls);
         }
         const rawFinalText = typeof textToSend === "string" ? textToSend : "";
         if (rawFinalText) {
@@ -323,8 +326,8 @@ export function createCardReplyStrategy(
       }
 
       // ---- block: only handle reasoning/media (other text blocks are unused) ----
-      if (payload.mediaUrls.length > 0) {
-        await ctx.deliverMedia(payload.mediaUrls);
+      if (mediaUrls.length > 0) {
+        await ctx.deliverMedia(mediaUrls);
       }
     },
 

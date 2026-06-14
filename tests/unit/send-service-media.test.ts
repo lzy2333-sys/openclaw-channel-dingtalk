@@ -1,3 +1,6 @@
+import * as fs from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
 import axios from 'axios';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -21,6 +24,8 @@ vi.mock('../../src/media-utils', () => ({
     uploadMedia: vi.fn(),
     detectMediaTypeFromExtension: vi.fn(),
     getVoiceDurationMs: vi.fn(),
+    prepareOutboundMediaAttachment: vi.fn(),
+    resolveOutboundMediaDir: vi.fn(() => '/tmp/openclaw-outbound'),
 }));
 
 vi.mock('axios', () => {
@@ -31,12 +36,23 @@ vi.mock('axios', () => {
     };
 });
 
-import { sendBySession, sendProactiveMedia } from '../../src/send-service';
-import { getVoiceDurationMs, uploadMedia as uploadMediaUtil } from '../../src/media-utils';
+import {
+    resendLatestMediaAsAttachmentOnly,
+    sendBySession,
+    sendProactiveMedia,
+    sendStrictMediaOnlyFallback,
+    shouldTriggerStrictMediaOnlyFallback,
+} from '../../src/send-service';
+import {
+    getVoiceDurationMs,
+    prepareOutboundMediaAttachment,
+    uploadMedia as uploadMediaUtil,
+} from '../../src/media-utils';
 
 const mockedAxios = vi.mocked(axios);
 const mockedUploadMedia = vi.mocked(uploadMediaUtil);
 const mockedGetVoiceDurationMs = vi.mocked(getVoiceDurationMs);
+const mockedPrepareOutboundMediaAttachment = vi.mocked(prepareOutboundMediaAttachment);
 
 describe('send-service media branches', () => {
     beforeEach(() => {
@@ -44,7 +60,16 @@ describe('send-service media branches', () => {
         (mockedAxios as any).isAxiosError = (err: unknown) => Boolean((err as { isAxiosError?: boolean })?.isAxiosError);
         mockedUploadMedia.mockReset();
         mockedGetVoiceDurationMs.mockReset();
+        mockedPrepareOutboundMediaAttachment.mockReset();
         mockedGetVoiceDurationMs.mockResolvedValue(1000);
+        mockedPrepareOutboundMediaAttachment.mockImplementation(async (mediaPath: string, mediaType: any) => ({
+            sourcePath: mediaPath,
+            outboundPath: `/tmp/openclaw-outbound/${String(mediaPath).split('/').pop()}`,
+            mediaType,
+            mimeType: mediaType === 'video' ? 'video/mp4' : 'application/octet-stream',
+            sizeBytes: 12,
+            sha256: 'a'.repeat(64),
+        }));
         messageContextMocks.upsertOutboundMessageContextMock.mockReset();
     });
 
@@ -80,7 +105,7 @@ describe('send-service media branches', () => {
 
         expect(mockedUploadMedia).toHaveBeenCalledWith(
             expect.anything(),
-            '/tmp/a.png',
+            '/tmp/openclaw-outbound/a.png',
             'image',
             expect.any(Function),
             undefined,
@@ -104,6 +129,21 @@ describe('send-service media branches', () => {
             msgtype: 'text',
             text: { content: 'fallback text\n\n📎 媒体发送失败，兜底链接/路径：/tmp/a.png' },
         });
+    });
+
+    it('sendBySession sends video as file attachment for DingTalk compatibility', async () => {
+        mockedUploadMedia.mockResolvedValueOnce({ mediaId: 'media_video_file_1', buffer: Buffer.from('vid') });
+        mockedAxios.mockResolvedValueOnce({ data: { ok: true } } as any);
+
+        await sendBySession(
+            { clientId: 'id', clientSecret: 'sec' } as any,
+            'https://session.webhook',
+            'ignored text',
+            { mediaPath: '/tmp/a.mp4', mediaType: 'video' }
+        );
+
+        const req = mockedAxios.mock.calls[0]?.[0] as any;
+        expect(req.data).toEqual({ msgtype: 'file', file: { media_id: 'media_video_file_1' } });
     });
 
     it('sendBySession bypasses proxy when configured', async () => {
@@ -166,7 +206,7 @@ describe('send-service media branches', () => {
 
         expect(mockedUploadMedia).toHaveBeenCalledWith(
             expect.anything(),
-            '/tmp/a.png',
+            '/tmp/openclaw-outbound/a.png',
             'image',
             expect.any(Function),
             undefined,
@@ -235,6 +275,44 @@ describe('send-service media branches', () => {
         );
     });
 
+    it('records media delivery log fields including ids and sendMode', async () => {
+        const log = { info: vi.fn(), error: vi.fn(), warn: vi.fn(), debug: vi.fn() };
+        mockedUploadMedia.mockResolvedValueOnce({ mediaId: 'media_video_log_1', buffer: Buffer.from('data') });
+        mockedAxios.mockResolvedValueOnce({
+            data: {
+                messageId: 'msg_1',
+                processQueryKey: 'q_log_1',
+                outTrackId: 'out_1',
+                cardInstanceId: 'card_1',
+            },
+        } as any);
+
+        await sendProactiveMedia(
+            { clientId: 'id', clientSecret: 'sec' } as any,
+            'cidA1B2C3',
+            '/tmp/a.mp4',
+            'video',
+            { log, sendMode: 'strict_media_only_fallback' } as any,
+        );
+
+        const entry = String(log.info.mock.calls.at(-1)?.[0] ?? '');
+        expect(entry).toContain('[DingTalk][MediaDelivery]');
+        const jsonPart = entry.slice(entry.indexOf('{'));
+        const payload = JSON.parse(jsonPart);
+        expect(payload).toMatchObject({
+            sourcePath: '/tmp/a.mp4',
+            outboundPath: '/tmp/openclaw-outbound/a.mp4',
+            sizeBytes: 12,
+            sha256: 'a'.repeat(64),
+            deliverySucceeded: true,
+            messageId: 'msg_1',
+            processQueryKey: 'q_log_1',
+            outTrackId: 'out_1',
+            cardInstanceId: 'card_1',
+            sendMode: 'strict_media_only_fallback',
+        });
+    });
+
     it('persists proactive media fallback text without emoji prefix', async () => {
         mockedUploadMedia.mockResolvedValueOnce({ mediaId: 'media_file_fallback', buffer: Buffer.from('data') });
         mockedAxios
@@ -287,5 +365,77 @@ describe('send-service media branches', () => {
 
         const req = mockedAxios.mock.calls[0]?.[0] as any;
         expect(req.proxy).toBe(false);
+    });
+
+    it('triggers strict media-only fallback when delivery succeeded but visibleVerified=false', () => {
+        expect(
+            shouldTriggerStrictMediaOnlyFallback({
+                deliverySucceeded: true,
+                visibleVerified: false,
+            }),
+        ).toBe(true);
+        expect(
+            shouldTriggerStrictMediaOnlyFallback({
+                deliverySucceeded: true,
+                visibleVerified: true,
+            }),
+        ).toBe(false);
+    });
+
+    it('sendStrictMediaOnlyFallback sends a session attachment-only payload', async () => {
+        mockedUploadMedia.mockResolvedValueOnce({ mediaId: 'media_video_fallback', buffer: Buffer.from('vid') });
+        mockedAxios.mockResolvedValueOnce({ data: { ok: true, messageId: 'fallback_msg_1' } } as any);
+
+        const result = await sendStrictMediaOnlyFallback(
+            { clientId: 'id', clientSecret: 'sec' } as any,
+            'cidA1B2C3',
+            '/tmp/a.mp4',
+            'video',
+            { sessionWebhook: 'https://session.webhook' } as any,
+        );
+
+        const req = mockedAxios.mock.calls[0]?.[0] as any;
+        expect(req.url).toBe('https://session.webhook');
+        expect(req.data).toEqual({ msgtype: 'file', file: { media_id: 'media_video_fallback' } });
+        expect(result.ok).toBe(true);
+    });
+
+    it('resendLatestMediaAsAttachmentOnly reads the latest media record and resends attachment-only', async () => {
+        const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dingtalk-resend-'));
+        const storePath = path.join(tempDir, 'sessions.json');
+        const recordPath = path.join(tempDir, 'dingtalk-latest-media-attachment.json');
+        fs.writeFileSync(
+            recordPath,
+            JSON.stringify({
+                accountId: 'main',
+                conversationId: 'cid_recorded',
+                target: 'cid_recorded',
+                mediaType: 'video',
+                sourcePath: '/tmp/source.mp4',
+                outboundPath: '/tmp/recorded.mp4',
+                sizeBytes: 123,
+                sha256: 'b'.repeat(64),
+                mimeType: 'video/mp4',
+                recordedAt: Date.now(),
+            }),
+        );
+        mockedUploadMedia.mockResolvedValueOnce({ mediaId: 'media_video_resend', buffer: Buffer.from('vid') });
+        mockedAxios.mockResolvedValueOnce({ data: { messageId: 'resend_msg_1' } } as any);
+
+        const result = await resendLatestMediaAsAttachmentOnly(
+            { clientId: 'id', clientSecret: 'sec' } as any,
+            { storePath, accountId: 'main' },
+        );
+
+        expect(result.ok).toBe(true);
+        const req = mockedAxios.mock.calls[0]?.[0] as any;
+        expect(req.data.msgKey).toBe('sampleFile');
+        expect(JSON.parse(req.data.msgParam)).toEqual({
+            mediaId: 'media_video_resend',
+            fileName: 'recorded.mp4',
+            fileType: 'mp4',
+        });
+
+        fs.rmSync(tempDir, { recursive: true, force: true });
     });
 });

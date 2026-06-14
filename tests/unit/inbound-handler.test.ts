@@ -8,6 +8,7 @@ const shared = vi.hoisted(() => ({
   sendBySessionMock: vi.fn(),
   sendMessageMock: vi.fn(),
   sendProactiveMediaMock: vi.fn(),
+  sendStrictMediaOnlyFallbackMock: vi.fn(),
   extractMessageContentMock: vi.fn(),
   downloadGroupFileMock: vi.fn(),
   getRuntimeMock: vi.fn(),
@@ -54,6 +55,7 @@ vi.mock("../../src/send-service", () => ({
   sendBySession: shared.sendBySessionMock,
   sendMessage: shared.sendMessageMock,
   sendProactiveMedia: shared.sendProactiveMediaMock,
+  sendStrictMediaOnlyFallback: shared.sendStrictMediaOnlyFallbackMock,
 }));
 
 vi.mock("../../src/media-utils", async () => {
@@ -80,6 +82,15 @@ vi.mock("../../src/session-lock", () => ({
 
 vi.mock("openclaw/plugin-sdk/reply-runtime", () => ({
   isAbortRequestText: shared.isAbortRequestTextMock,
+}));
+
+vi.mock("openclaw/plugin-sdk/command-auth", () => ({
+  maybeResolveTextAlias: vi.fn(() => null),
+  resolveNativeCommandSessionTargets: vi.fn(() => []),
+}));
+
+vi.mock("openclaw/plugin-sdk/core", () => ({
+  buildChannelConfigSchema: vi.fn((schema: unknown) => schema),
 }));
 
 vi.mock("../../src/message-context-store", async () => {
@@ -177,7 +188,9 @@ describe("inbound-handler", () => {
     shared.sendBySessionMock.mockReset();
     shared.sendMessageMock.mockReset();
     shared.sendProactiveMediaMock.mockReset();
+    shared.sendStrictMediaOnlyFallbackMock.mockReset();
     shared.sendProactiveMediaMock.mockResolvedValue({ ok: true });
+    shared.sendStrictMediaOnlyFallbackMock.mockResolvedValue({ ok: true });
     shared.prepareMediaInputMock.mockReset();
     shared.prepareMediaInputMock.mockImplementation(async (rawMediaUrl: string) => ({
       path: `/tmp/prepared/${path.basename(rawMediaUrl) || "media.bin"}`,
@@ -3857,6 +3870,20 @@ describe("inbound-handler", () => {
       1,
       expect.anything(),
       "user_1",
+      "final output",
+      expect.objectContaining({
+        sessionWebhook: "https://session.webhook",
+        quotedRef: {
+          targetDirection: "inbound",
+          key: "msgId",
+          value: "m_media_text",
+        },
+      }),
+    );
+    expect(shared.sendMessageMock).toHaveBeenNthCalledWith(
+      2,
+      expect.anything(),
+      "user_1",
       "",
       expect.objectContaining({
         sessionWebhook: "https://session.webhook",
@@ -3869,18 +3896,72 @@ describe("inbound-handler", () => {
         },
       }),
     );
+  });
+
+  it("deliver callback sends normal video delivery plus strict attachment-only fallback", async () => {
+    const runtime = buildRuntime();
+    runtime.channel.reply.dispatchReplyWithBufferedBlockDispatcher = vi
+      .fn()
+      .mockImplementation(async ({ dispatcherOptions }) => {
+        await dispatcherOptions.deliver(
+          { text: "看视频", mediaUrl: "https://cdn.example.com/clip.mp4" },
+          { kind: "final" },
+        );
+        return { queuedFinal: false };
+      });
+    shared.getRuntimeMock.mockReturnValueOnce(runtime);
+    shared.resolveOutboundMediaTypeMock.mockReturnValueOnce("video");
+    shared.sendProactiveMediaMock.mockResolvedValueOnce({ ok: true, messageId: "normal_media_1" });
+    shared.sendStrictMediaOnlyFallbackMock.mockResolvedValueOnce({ ok: true, messageId: "fallback_media_1" } as any);
+
+    await handleDingTalkMessage({
+      cfg: {},
+      accountId: "main",
+      sessionWebhook: "https://session.webhook",
+      log: undefined,
+      dingtalkConfig: { dmPolicy: "open", messageType: "markdown", ackReaction: "" } as any,
+      data: {
+        msgId: "m_media_video_fallback",
+        msgtype: "text",
+        text: { content: "hello" },
+        conversationType: "1",
+        conversationId: "cid_ok",
+        senderId: "user_1",
+        chatbotUserId: "bot_1",
+        sessionWebhook: "https://session.webhook",
+        createAt: Date.now(),
+      },
+    } as any);
+
     expect(shared.sendMessageMock).toHaveBeenNthCalledWith(
-      2,
+      1,
       expect.anything(),
       "user_1",
-      "final output",
+      "看视频",
       expect.objectContaining({
         sessionWebhook: "https://session.webhook",
-        quotedRef: {
-          targetDirection: "inbound",
-          key: "msgId",
-          value: "m_media_text",
-        },
+      }),
+    );
+    expect(shared.sendProactiveMediaMock).toHaveBeenNthCalledWith(
+      1,
+      expect.anything(),
+      "user_1",
+      "/tmp/prepared/clip.mp4",
+      "video",
+      expect.objectContaining({
+        conversationId: "cid_ok",
+      }),
+    );
+    expect(shared.sendStrictMediaOnlyFallbackMock).toHaveBeenNthCalledWith(
+      1,
+      expect.anything(),
+      "user_1",
+      "/tmp/prepared/clip.mp4",
+      "video",
+      expect.objectContaining({
+        sessionWebhook: "https://session.webhook",
+        conversationId: "cid_ok",
+        visibleVerified: false,
       }),
     );
   });

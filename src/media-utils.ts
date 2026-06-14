@@ -5,7 +5,7 @@
  * Provides functions for media type detection and file upload to DingTalk media servers.
  */
 
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import * as os from "node:os";
 import * as path from "node:path";
 import { promises as fsPromises } from "node:fs";
@@ -689,6 +689,112 @@ export interface UploadMediaResult {
   buffer: Buffer;
 }
 
+export interface PreparedOutboundMediaAttachment {
+  sourcePath: string;
+  outboundPath: string;
+  mediaType: DingTalkMediaType;
+  mimeType: string;
+  sizeBytes: number;
+  sha256: string;
+}
+
+function resolveOpenClawStateDir(): string {
+  const fromEnv = process.env.OPENCLAW_STATE_DIR?.trim();
+  if (fromEnv) {
+    return fromEnv;
+  }
+  return path.join(os.homedir(), ".openclaw");
+}
+
+export function resolveOutboundMediaDir(): string {
+  return path.join(resolveOpenClawStateDir(), "media", "outbound");
+}
+
+function detectMimeTypeForMediaPath(mediaPath: string, mediaType: DingTalkMediaType): string {
+  const ext = path.extname(mediaPath).toLowerCase();
+  if (ext === ".mp4" || mediaType === "video") {
+    return "video/mp4";
+  }
+  if (ext === ".png") {
+    return "image/png";
+  }
+  if (ext === ".jpg" || ext === ".jpeg") {
+    return "image/jpeg";
+  }
+  if (ext === ".gif") {
+    return "image/gif";
+  }
+  if (ext === ".bmp") {
+    return "image/bmp";
+  }
+  if (ext === ".mp3") {
+    return "audio/mpeg";
+  }
+  if (ext === ".amr") {
+    return "audio/amr";
+  }
+  if (ext === ".wav") {
+    return "audio/wav";
+  }
+  return "application/octet-stream";
+}
+
+export async function prepareOutboundMediaAttachment(
+  mediaPath: string,
+  mediaType: DingTalkMediaType,
+  options?: { mediaLocalRoots?: string[]; outboundDir?: string },
+): Promise<PreparedOutboundMediaAttachment> {
+  const normalizedSourcePath = mediaPath.trim();
+  if (!normalizedSourcePath) {
+    throw new Error("Media source path is required.");
+  }
+
+  const { buffer, size } = await readMediaBuffer(normalizedSourcePath, options);
+  if (size <= 0) {
+    throw new Error(`Media file is empty: ${normalizedSourcePath}`);
+  }
+
+  const ext = path.extname(normalizedSourcePath).toLowerCase();
+  if (mediaType === "video" && ext !== ".mp4") {
+    throw new Error(`DingTalk video attachment must be an .mp4 file: ${normalizedSourcePath}`);
+  }
+
+  const mimeType = detectMimeTypeForMediaPath(normalizedSourcePath, mediaType);
+  if (mediaType === "video" && mimeType !== "video/mp4") {
+    throw new Error(`DingTalk video attachment must resolve to video/mp4: ${normalizedSourcePath}`);
+  }
+
+  const outboundDir = options?.outboundDir || resolveOutboundMediaDir();
+  await fsPromises.mkdir(outboundDir, { recursive: true });
+
+  const outboundExt = ext || (mediaType === "video" ? ".mp4" : "");
+  const outboundPath = path.join(
+    outboundDir,
+    `${path.basename(normalizedSourcePath, ext)}---${randomUUID()}${outboundExt}`,
+  );
+
+  await fsPromises.writeFile(outboundPath, buffer);
+  const outboundStat = await fsPromises.stat(outboundPath);
+  if (!outboundStat.isFile()) {
+    throw new Error(`Outbound media copy missing after write: ${outboundPath}`);
+  }
+  if (outboundStat.size !== size) {
+    throw new Error(
+      `Outbound media copy size mismatch: source=${size} outbound=${outboundStat.size} path=${outboundPath}`,
+    );
+  }
+
+  const sha256 = createHash("sha256").update(buffer).digest("hex");
+  return {
+    sourcePath: normalizedSourcePath,
+    outboundPath,
+    mediaType,
+    mimeType,
+    sizeBytes: size,
+    sha256,
+  };
+}
+
 export async function uploadMedia(
   config: DingTalkConfig,
   mediaPath: string,
@@ -699,17 +805,20 @@ export async function uploadMedia(
 ): Promise<UploadMediaResult | null> {
   try {
     const token = await getAccessToken(config, log);
+    // DingTalk robot delivery is more reliable when MP4 is uploaded as a file
+    // attachment. The downstream send-service already uses sampleFile for video.
+    const uploadType: DingTalkMediaType = mediaType === "video" ? "file" : mediaType;
 
     // Read file via sandbox-aware bridge (falls back to direct fs for host paths)
     const { buffer, size } = await readMediaBuffer(mediaPath, options, log);
 
     // Check file size
-    const sizeLimit = FILE_SIZE_LIMITS[mediaType];
+    const sizeLimit = FILE_SIZE_LIMITS[uploadType];
     if (size > sizeLimit) {
       const sizeMB = (size / (1024 * 1024)).toFixed(2);
       const limitMB = (sizeLimit / (1024 * 1024)).toFixed(2);
       log?.error?.(
-        `[DingTalk] Media file too large: ${sizeMB}MB exceeds ${limitMB}MB limit for ${mediaType}`,
+        `[DingTalk] Media file too large: ${sizeMB}MB exceeds ${limitMB}MB limit for ${uploadType}`,
       );
       return null;
     }
@@ -720,9 +829,9 @@ export async function uploadMedia(
     const form = new FormData();
     form.append("media", buffer, { filename });
 
-    const uploadUrl = `https://oapi.dingtalk.com/media/upload?access_token=${token}&type=${mediaType}`;
+    const uploadUrl = `https://oapi.dingtalk.com/media/upload?access_token=${token}&type=${uploadType}`;
 
-    log?.debug?.(`[DingTalk] Uploading media: ${filename} (${size} bytes) as ${mediaType}`);
+    log?.debug?.(`[DingTalk] Uploading media: ${filename} (${size} bytes) as ${uploadType}`);
 
     const response = await axios.post(uploadUrl, form, {
       headers: form.getHeaders(),

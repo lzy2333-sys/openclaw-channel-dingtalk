@@ -1,5 +1,8 @@
 {
   "id": "dingtalk",
+  "activation": {
+    "onStartup": false
+  },
   "channels": ["dingtalk"],
   "configSchema": {
     "type": "object",
