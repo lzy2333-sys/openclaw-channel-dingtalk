@@ -257,6 +257,37 @@ function bindStreamSocketDiagnostics(params: {
   });
 }
 
+function parseDingTalkAccountAllowlistEnv(): Set<string> | null {
+  const raw = process.env.OPENCLAW_DINGTALK_ACCOUNTS;
+  if (typeof raw !== "string" || !raw.trim()) {
+    return null;
+  }
+
+  const normalized = raw
+    .split(",")
+    .map((item) => item.trim().toLowerCase())
+    .filter(Boolean);
+
+  return normalized.length > 0 ? new Set(normalized) : null;
+}
+
+function isDingTalkAccountAllowedByEnv(accountId?: string | null): boolean {
+  const allowlist = parseDingTalkAccountAllowlistEnv();
+  if (!allowlist) {
+    return true;
+  }
+
+  return allowlist.has(String(accountId || "").trim().toLowerCase());
+}
+
+function getDingTalkAccountAllowlistDisabledReason(accountId?: string | null): string | null {
+  if (isDingTalkAccountAllowedByEnv(accountId)) {
+    return null;
+  }
+
+  return `[dingtalk] account skipped by OPENCLAW_DINGTALK_ACCOUNTS: ${String(accountId || "").trim()}`;
+}
+
 const INFLIGHT_TTL_MS = 5 * 60 * 1000; // 5 min safety net for hung handlers
 const processingDedupKeys = new Map<string, number>(); // key → timestamp when acquired
 export const CHANNEL_INFLIGHT_NAMESPACE_POLICY = "memory-only" as const;
@@ -536,14 +567,17 @@ export const dingtalkPlugin: DingTalkChannelPlugin = {
       const account = config.accounts?.[id];
       const resolvedConfig = account ? mergeAccountWithDefaults(config, account) : config;
       const configured = Boolean(resolvedConfig.clientId && resolvedConfig.clientSecret);
+      const allowlistDisabledReason = getDingTalkAccountAllowlistDisabledReason(id);
       return {
         accountId: id,
         config: resolvedConfig,
-        enabled: resolvedConfig.enabled !== false,
+        enabled: allowlistDisabledReason ? false : resolvedConfig.enabled !== false,
         configured,
         name: resolvedConfig.name || null,
       };
     },
+    disabledReason: (account: ResolvedAccount) =>
+      getDingTalkAccountAllowlistDisabledReason(account?.accountId) || "disabled",
     defaultAccountId: (): string => "default",
     isConfigured: (account: ResolvedAccount): boolean =>
       Boolean(account.config?.clientId && account.config?.clientSecret),
