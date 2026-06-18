@@ -1,3 +1,54 @@
+// ---------------------------------------------------------------------------
+// Global fetch proxy setup (undici ProxyAgent)
+//
+// Node.js 22 native fetch() is backed by undici. This sets the global
+// dispatcher so that LLM fetch() calls from OpenClaw gateway core flow
+// through the configured HTTP(S) proxy. The undici dispatcher only affects
+// native fetch() / undici.request(), NOT axios calls (send-service, auth,
+// media-utils), so DingTalk API paths are left untouched.
+//
+// This MUST execute before any other module imports that might trigger
+// network requests.
+// ---------------------------------------------------------------------------
+import { ProxyAgent, setGlobalDispatcher } from "undici";
+
+function resolveFetchProxyUrl(): string | null {
+  return (
+    process.env.HTTPS_PROXY ||
+    process.env.https_proxy ||
+    process.env.HTTP_PROXY ||
+    process.env.http_proxy ||
+    process.env.ALL_PROXY ||
+    process.env.all_proxy ||
+    null
+  );
+}
+
+function sanitizeProxyForLog(proxyUrl: string): string {
+  try {
+    const url = new URL(proxyUrl);
+    return `host=${url.hostname} port=${url.port || (url.protocol === "https:" ? "443" : "80")}`;
+  } catch {
+    return "host=invalid port=unknown";
+  }
+}
+
+{
+  const proxyUrl = resolveFetchProxyUrl();
+  if (proxyUrl) {
+    try {
+      setGlobalDispatcher(new ProxyAgent(proxyUrl));
+      console.log(`[dingtalk-src] global fetch proxy enabled ${sanitizeProxyForLog(proxyUrl)}`);
+    } catch (error: unknown) {
+      console.warn(
+        `[dingtalk-src] global fetch proxy setup failed: ` +
+        `${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
 import { defineChannelPluginEntry, type OpenClawPluginApi } from "openclaw/plugin-sdk/core";
 import { readStringParam } from "openclaw/plugin-sdk/param-readers";
 import { dingtalkPlugin } from "./src/channel";
