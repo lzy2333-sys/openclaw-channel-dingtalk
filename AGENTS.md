@@ -303,3 +303,86 @@ pnpm test:coverage
 - CI should run `pnpm test` on every push and pull request
 - Coverage can be generated with `pnpm test:coverage`
 - When the task involves DingTalk real-device validation, PR-scoped test checklists, `验证 TODO` drafting, or contributor-workflow updates for that process, read and follow `skills/dingtalk-real-device-testing/SKILL.md` first.
+
+---
+
+## Linziyao OpenClaw Active Business Context
+
+**每次处理本项目，必须先阅读：**
+```
+/home/linziyao/.openclaw/OPENCLAW_ACTIVE_CONTEXT.md
+```
+
+**当前唯一可信 Zoho 前发信准备包（canonical eligible baseline）：**
+```
+/home/linziyao/.openclaw/outreach-preview/20260707-103453/
+```
+
+**Latest eligible symlink：**
+```
+/home/linziyao/.openclaw/outreach-preview/latest-eligible
+```
+
+**禁止使用旧目录进行真实发信准备：**
+```
+/home/linziyao/.openclaw/outreach-preview/20260707-102036/
+```
+
+**当前安全边界：**
+- Zoho Mail: NOT CONNECTED
+- SMTP: NOT USED
+- IMAP: NOT USED
+- Cold Email System: NOT CONNECTED
+- CRM: NOT CONNECTED
+- 不允许发邮件（emailSent: false）
+- 不允许写 CRM（crmApplied: false）
+- 不允许导入 EDM（edmImported: false）
+- 不允许调用 Bright Data real（brightDataCalled: false）
+- 不允许调用 Snov.io（snovioCalled: false）
+- 不允许创建 campaign（campaignCreated: false）
+
+**如果要生成未来 Zoho 准备包，必须使用严格命令：**
+```bash
+node scripts/lead-review-queue.mjs outreach-preview \
+  --status reviewed \
+  --provider public-web-preview \
+  --require-homepage-verified \
+  --exclude-preview-providers \
+  --exclude-mock \
+  --min-score 60 \
+  --include-excluded-report \
+  --reviewed-by linziyao \
+  --campaign-name "South Africa Mining Conveyor Belt Outreach" \
+  --mailbox-provider zoho \
+  --cold-email-tool generic
+```
+
+**查看当前 baseline：**
+```bash
+node scripts/lead-review-queue.mjs outreach-preview current
+```
+
+**Eligible lead（唯一）：** Becker Mining Supplies South Africa
+**Excluded:** Acme Mining SA (crm-preview/mock), Belt Brokers (missing homepage validation)
+
+---
+
+## Google Places Preview Status
+
+**provider:** `google-places-preview` — skeleton + secret loader + config check + mock dry-run completed.
+
+**Secret file:** `/home/linziyao/.openclaw/secrets/google-places.env` (gitignored)
+**Example:** `/home/linziyao/.openclaw/secrets/google-places.env.example`
+
+**Config check:**
+```bash
+node scripts/lead-discovery-dry-run.mjs --provider google-places-preview --check-google-places-config
+```
+
+**Current:** API key not configured. Real HTTP call not implemented. Google Places API was never called.
+
+**Key priority:** env `GOOGLE_PLACES_API_KEY` > secrets file > missing. Full key is never printed.
+
+**Future real smoke needs:** key + `OPENCLAW_ENABLE_GOOGLE_PLACES_PREVIEW=true` + `--allow-google-places-readonly` + `--real-google-places-smoke` + limit≤3 + real HTTP impl.
+
+**Security:** never paste key to AI. never write key into AGENTS.md. never commit secrets file.
