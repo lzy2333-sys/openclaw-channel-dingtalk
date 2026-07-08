@@ -1,5 +1,22 @@
 # PROJECT KNOWLEDGE BASE
 
+## OpenClaw Lead Discovery Runtime AI Provider Rule
+
+Cross-repo rule for OpenClaw lead discovery:
+
+- Provider-first discovery stays: Exa, Tavily, Firecrawl Search, Firecrawl crawl/extract, Scrapling, homepage validation, DuckDuckGo fallback, autoscore.
+- If the running discovery pipeline needs AI reasoning, summarization, targetFit judgment, enrichment summary, or evidence summary, the default runtime AI provider must be DeepSeek.
+- This is a runtime system rule, not a requirement that the current code editor or coding assistant must be DeepSeek.
+- Local-first still applies: heuristic filters and autoscore should run before any AI call.
+- Do not default to Codex / OpenAI for bulk 20 / 50 / 100-candidate runtime classification.
+
+Relevant OpenClaw memory files:
+- `/home/linziyao/.openclaw/OPENCLAW_PROVIDER_REGISTRY.md`
+- `/home/linziyao/.openclaw/OPENCLAW_WORKER_REGISTRY.md`
+- `/home/linziyao/.openclaw/OPENCLAW_ACTIVE_CONTEXT.md`
+- `/home/linziyao/.openclaw/OPENCLAW_PROVIDER_FIRST_LEAD_DISCOVERY_RUNBOOK.md`
+- `/home/linziyao/.openclaw/OPENCLAW_LEAD_DISCOVERY_RUNTIME_AI_PROVIDER_RULE.md`
+
 **Generated:** 2026-03-28
 **Type:** OpenClaw DingTalk Channel Plugin
 
