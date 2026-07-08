@@ -386,3 +386,10 @@ node scripts/lead-discovery-dry-run.mjs --provider google-places-preview --check
 **Future real smoke needs:** key + `OPENCLAW_ENABLE_GOOGLE_PLACES_PREVIEW=true` + `--allow-google-places-readonly` + `--real-google-places-smoke` + limit≤3 + real HTTP impl.
 
 **Security:** never paste key to AI. never write key into AGENTS.md. never commit secrets file.
+
+---
+
+## Batch Lead Discovery Provider Rule
+
+批量获客时必须参考 `/home/linziyao/.openclaw/OPENCLAW_PROVIDER_REGISTRY.md`。
+优先使用 Exa / Tavily / Firecrawl / Scrapling 组合，不要退回人工逐条筛选。
