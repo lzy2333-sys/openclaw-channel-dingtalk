@@ -1,0 +1,74 @@
+{
+  "market": "south_africa_conveyor",
+  "description": "South Africa conveyor belt distributors, suppliers, and mining/material handling companies",
+  "queries": [
+    "South Africa conveyor belt distributors",
+    "South Africa mining conveyor belt suppliers",
+    "conveyor belt suppliers Johannesburg Gauteng mining",
+    "bulk material handling conveyor belt South Africa",
+    "rubber conveyor belt distributors South Africa mining",
+    "mining equipment conveyor belt distributors South Africa",
+    "material handling equipment conveyor suppliers South Africa",
+    "conveyor belt suppliers Gauteng South Africa",
+    "conveyor belt suppliers Durban KwaZulu-Natal",
+    "conveyor belt suppliers Cape Town Western Cape",
+    "industrial rubber belting suppliers South Africa",
+    "conveyor idler roller suppliers South Africa",
+    "mining conveyor services South Africa",
+    "conveyor belt splicing service South Africa",
+    "conveyor systems engineering South Africa",
+    "Botswana mining conveyor suppliers",
+    "Namibia mining conveyor belt distributors",
+    "Zambia Copperbelt conveyor belt suppliers"
+  ],
+  "providers": ["exa"],
+  "providerLimit": 10,
+  "excludedDomains": [
+    "beckerminingsupplies.co.za", "beltbrokers.co.za",
+    "beltingedge.com", "brelko.com", "tru-trac.com", "bluebelt.co.za",
+    "conveyorbms.co.za", "belttech.co.za", "powercon.co.za", "trucorubber.com",
+    "moretmining.com", "beminindustries.co.za", "facetengineering.co.za",
+    "neptek.com", "flexicon.co.za", "vertex-automation.co.za",
+    "cbgmhs.co.za", "nationalconveyor.co.za",
+    "lorbrand.com", "cgbelting.com", "ts5mininggroup.co.za"
+  ],
+  "excludedDomainsNote": "Stage 4G-B batch1 (16) + Stage 5E/5F batch2 (3) = 19 total CRM'd companies",
+  "homepageValidation": {
+    "concurrency": 4,
+    "fetchTimeoutMs": 7000,
+    "maxPaths": 10,
+    "retry": 1
+  },
+  "emailCollection": {
+    "concurrency": 4,
+    "fetchTimeoutMs": 7000,
+    "maxPaths": 8,
+    "retry": 0
+  },
+  "emailVerification": {
+    "concurrency": 4,
+    "dnsTimeoutMs": 5000,
+    "smtpHandshake": false
+  },
+  "scoring": {
+    "autoApprovalThreshold": 90,
+    "requireEmailDomainMatch": true,
+    "requireMxValid": true
+  },
+  "crmWrite": {
+    "maxWritesPerRun": 20,
+    "canaryFirst": true,
+    "canaryCount": 1,
+    "rateLimitPerSecond": 1
+  },
+  "draftGeneration": {
+    "variantsPerLead": 3,
+    "model": "codex-chatgpt-tokens",
+    "fallbackToOpenAI": false,
+    "maxRetries": 1
+  },
+  "branding": {
+    "companyName": "Sansheng Conveyor",
+    "forbiddenBrands": ["AAA Conveyor"]
+  }
+}
