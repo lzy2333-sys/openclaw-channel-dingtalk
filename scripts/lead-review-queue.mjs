@@ -2318,6 +2318,10 @@ export function parseLeadReviewQueueArgs(argv) {
     return { command };
   }
 
+  if (command === "autoscore") {
+    return { command };
+  }
+
   throw new Error(`unsupported command: ${command}`);
 }
 
@@ -2475,10 +2479,176 @@ async function main() {
     return;
   }
 
+  if (parsed.command === "autoscore") {
+    const result = await autoscoreReviewQueue();
+    process.stdout.write(`${formatAutoscoreMarkdown(result)}\n`);
+    return;
+  }
+
   if (parsed.command === "summary") {
     const summary = await summarizeReviewQueue();
     process.stdout.write(`${formatReviewQueueSummaryMarkdown(summary)}\n`);
   }
+}
+
+// ── autoscore: auto-filter review queue items ──
+
+const AUTOSCORE_INDUSTRY_SIGNALS = [
+  "conveyor", "belt", "mining", "industrial", "supplier",
+  "distributor", "material", "handling", "bulk",
+];
+
+export async function autoscoreReviewQueue(options = {}) {
+  const reviewQueueDir = readString(options.reviewQueueDir, DEFAULT_REVIEW_QUEUE_DIR);
+  const items = await listReviewQueueItems({ reviewQueueDir });
+
+  const autoEligible = [];
+  const needsReview = [];
+  const rejected = [];
+
+  for (const item of items) {
+    const provider = readString(item.provider);
+    const hv = item.homepageValidation || {};
+    const hvDecision = readString(hv.validationDecision || item.homepageValidationDecision);
+    const website = readString(item.website);
+    const companyName = readString(item.companyName);
+    const score = typeof item.score === "number" ? item.score : 0;
+    const targetFit = readString(item.targetFit);
+    const signals = hv.signals || {};
+    const qw = Array.isArray(item.qualityWarnings) ? item.qualityWarnings : [];
+
+    // Count industry signals from homepage validation
+    const hasConveyor = signals.hasConveyorKeywords === true;
+    const hasMining = signals.hasMiningKeywords === true;
+    const hasDistributor = signals.hasDistributorKeywords === true;
+    const hasIndustry = signals.hasIndustryKeywords === true;
+    const signalCount = [hasConveyor, hasMining, hasDistributor, hasIndustry].filter(Boolean).length;
+
+    const reasons = [];
+    let status = "needs_review";
+
+    // ── Auto-reject rules ──
+    if (provider === "crm-preview" || provider.includes("mock") || provider.includes("test")) {
+      reasons.push("mock_or_crm_preview_provider");
+      status = "rejected";
+    } else if (!website || website.includes("example.com") || website.includes(".example") || website.includes("localhost")) {
+      reasons.push("invalid_or_mock_website");
+      status = "rejected";
+    } else if (!companyName) {
+      reasons.push("missing_company_name");
+      status = "rejected";
+    } else if (score < 50) {
+      reasons.push("score_below_50");
+      status = "rejected";
+    } else if (qw.includes("domain_company_name_mismatch") && !signals.hasCompanyNameOnPage) {
+      reasons.push("domain_company_name_mismatch_no_hv");
+      status = "rejected";
+    }
+
+    // ── Auto-eligible rules ──
+    if (status !== "rejected") {
+      if (
+        provider === "public-web-preview" &&
+        hvDecision === "homepage_verified_needs_human_review" &&
+        website &&
+        companyName &&
+        targetFit &&
+        ["potential_distributor", "potential_end_user"].includes(targetFit) &&
+        score >= 60 &&
+        signalCount >= 3
+      ) {
+        status = "auto_eligible";
+        reasons.push("all_criteria_met");
+      } else if (score >= 70 && signalCount >= 2) {
+        status = "auto_eligible";
+        reasons.push("high_score_strong_signals");
+      } else if (score >= 50) {
+        status = "needs_review";
+        if (score < 60) reasons.push("score_below_60");
+        if (signalCount < 2) reasons.push("insufficient_industry_signals");
+        if (!hvDecision) reasons.push("missing_homepage_validation");
+      }
+    }
+
+    const entry = {
+      companyName,
+      website,
+      provider,
+      score,
+      targetFit,
+      autoFilterStatus: status,
+      autoFilterReasons: reasons,
+      signalCount,
+      hvDecision,
+      hasCompanyNameOnPage: signals.hasCompanyNameOnPage === true,
+      duplicateCheckStatus: readString(item.duplicateCheckStatus || "unknown"),
+      recommendedAction: status === "auto_eligible" ? "ready_for_outreach_preview" : status === "needs_review" ? "manual_review" : "do_not_use",
+    };
+
+    if (status === "auto_eligible") autoEligible.push(entry);
+    else if (status === "needs_review") needsReview.push(entry);
+    else rejected.push(entry);
+  }
+
+  return {
+    totalCandidates: items.length,
+    autoEligibleCount: autoEligible.length,
+    needsReviewCount: needsReview.length,
+    rejectedCount: rejected.length,
+    autoEligible,
+    needsReview,
+    rejected,
+  };
+}
+
+export function formatAutoscoreMarkdown(result) {
+  const lines = [
+    "# OpenClaw Auto-Filter Report",
+    "",
+    "## Summary",
+    renderList([
+      `totalCandidates: ${result.totalCandidates}`,
+      `autoEligible: ${result.autoEligibleCount}`,
+      `needsReview: ${result.needsReviewCount}`,
+      `rejected: ${result.rejectedCount}`,
+    ]),
+    "",
+  ];
+
+  if (result.autoEligible.length > 0) {
+    lines.push("## Auto Eligible", "");
+    for (const item of result.autoEligible) {
+      lines.push(`- **${item.companyName}** (${item.website || "n/a"})`);
+      lines.push(`  score=${item.score} targetFit=${item.targetFit} hv=${item.hvDecision || "none"} signals=${item.signalCount} reasons=${item.autoFilterReasons.join(",")}`);
+      lines.push("");
+    }
+  }
+
+  if (result.needsReview.length > 0) {
+    lines.push("## Needs Review", "");
+    for (const item of result.needsReview) {
+      lines.push(`- **${item.companyName}** (${item.website || "n/a"})`);
+      lines.push(`  score=${item.score} targetFit=${item.targetFit} hv=${item.hvDecision || "none"} signals=${item.signalCount} reasons=${item.autoFilterReasons.join(",")}`);
+      lines.push("");
+    }
+  }
+
+  if (result.rejected.length > 0) {
+    lines.push("## Rejected", "");
+    for (const item of result.rejected) {
+      lines.push(`- **${item.companyName}** (${item.website || "n/a"})`);
+      lines.push(`  score=${item.score} reasons=${item.autoFilterReasons.join(",")}`);
+      lines.push("");
+    }
+  }
+
+  lines.push(
+    "## Safety",
+    renderList(["no database write", "no email", "no CRM apply", "no external API"]),
+    ""
+  );
+
+  return lines.join("\n");
 }
 
 const entryPath = process.argv[1] ? path.resolve(process.argv[1]) : "";
