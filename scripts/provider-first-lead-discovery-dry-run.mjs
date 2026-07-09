@@ -26,6 +26,7 @@ function parseArgs(argv = process.argv.slice(2)) {
     homepageFetchTimeoutMs: 7000,
     homepageMaxPaths: 10,
     homepageRetry: 1,
+    country: null,
     dryRun: false,
     collectEmails: false,
     emailCollectionLimit: 31,
@@ -91,6 +92,7 @@ function parseArgs(argv = process.argv.slice(2)) {
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--market" && argv[i + 1]) { args.market = argv[++i]; }
+    else if (a === "--country" && argv[i + 1]) { args.country = argv[++i]; }
     else if (a === "--limit" && argv[i + 1]) { args.limit = safeInt(argv[++i], args.limit); }
     else if (a === "--providers" && argv[i + 1]) { args.providers = argv[++i]; }
     else if (a === "--validate-homepages") { args.validateHomepages = true; }
@@ -163,6 +165,21 @@ function parseArgs(argv = process.argv.slice(2)) {
 }
 
 // ── Market queries ──
+// ── Dynamic country queries ──
+function generateCountryQueries(country) {
+  const c = (country || "South Africa").trim();
+  return [
+    `${c} conveyor belt supplier`,
+    `${c} conveyor belt distributor`,
+    `${c} mining conveyor supplier`,
+    `${c} industrial belt distributor`,
+    `${c} material handling equipment conveyor`,
+    `${c} rubber conveyor belting`,
+    `${c} conveyor components supplier`,
+    `${c} conveyor belt manufacturers`,
+  ];
+}
+
 const MARKET_QUERIES = {
   south_africa_conveyor: [
     "South Africa conveyor belt distributors",
@@ -1640,7 +1657,22 @@ async function main() {
   }
   console.error("");
 
-  const queries = MARKET_QUERIES[cliArgs.market] || MARKET_QUERIES.south_africa_conveyor;
+  // Dynamic query generation: country queries take priority over market fallback
+  let queries;
+  if (cliArgs.country) {
+    queries = generateCountryQueries(cliArgs.country);
+    console.error(`=== COUNTRY QUERIES: ${cliArgs.country} (${queries.length} queries) ===`);
+    for (const q of queries) console.error(`  - ${q}`);
+  } else if (MARKET_QUERIES[cliArgs.market]) {
+    queries = MARKET_QUERIES[cliArgs.market];
+  } else if (cliArgs.market && cliArgs.market !== "south_africa_conveyor") {
+    // Unknown market — try to extract country name from market_id
+    const countryGuess = cliArgs.market.replace(/_conveyor$/, "").replace(/_/g, " ");
+    queries = generateCountryQueries(countryGuess);
+    console.error(`=== FALLBACK COUNTRY QUERIES from market: ${countryGuess} ===`);
+  } else {
+    queries = MARKET_QUERIES.south_africa_conveyor;
+  }
   const providerList = cliArgs.providers.split(",").map(s => s.trim().toLowerCase());
 
   await fs.mkdir(REVIEW_QUEUE_DIR, { recursive: true });

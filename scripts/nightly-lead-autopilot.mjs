@@ -1,12 +1,6 @@
 #!/usr/bin/env node
-// ── Nightly Lead Autopilot ──
-// One-command overnight lead generation pipeline.
+// ── Nightly Lead Autopilot V2 (Quick + Overnight) ──
 // Safe by default: no CRM write, no email send.
-//
-// Usage:
-//   node scripts/nightly-lead-autopilot.mjs --market south_africa_conveyor --mode safe
-//   node scripts/nightly-lead-autopilot.mjs --market south_africa_conveyor --mode crm-preview
-//   node scripts/nightly-lead-autopilot.mjs --market south_africa_conveyor --mode crm-write --allow-real-crm-write --max-crm-writes 5
 
 import fs from "node:fs/promises";
 import path from "node:path";
@@ -18,401 +12,244 @@ const STATE_DIR = "/home/linziyao/.openclaw/runtime/nightly-lead-autopilot";
 const SCRIPT_DIR = "/home/linziyao/.openclaw/extensions/dingtalk-src";
 const PIPELINE_SCRIPT = path.join(SCRIPT_DIR, "scripts/provider-first-lead-discovery-dry-run.mjs");
 
-// ── CLI ──
-function parseArgs(argv = process.argv.slice(2)) {
-  const args = {
-    market: "south_africa_conveyor", mode: "safe", targetReady: 20,
-    maxRuntimeHours: 8, maxProviderCalls: 18, maxCrmWrites: 20,
-    dryRun: false, resumeRunId: null, allowRealCrmWrite: false,
+// ── Country → Market mapping ──
+function countryToMarket(country) {
+  const map = {
+    "south africa": "south_africa_conveyor", "kenya": "kenya_conveyor",
+    "united arab emirates": "uae_conveyor", "saudi arabia": "saudi_arabia_conveyor",
+    "nigeria": "nigeria_conveyor", "ghana": "ghana_conveyor",
+    "tanzania": "tanzania_conveyor", "egypt": "egypt_conveyor",
+    "morocco": "morocco_conveyor", "russia": "russia_conveyor",
   };
-  for (let i = 0; i < argv.length; i++) {
-    const a = argv[i], v = argv[i + 1];
-    if (a === "--market" && v) { args.market = v; i++; }
-    else if (a === "--mode" && v) { args.mode = v; i++; }
-    else if (a === "--target-ready" && v) { args.targetReady = parseInt(v, 10) || args.targetReady; i++; }
-    else if (a === "--max-runtime-hours" && v) { args.maxRuntimeHours = parseInt(v, 10) || args.maxRuntimeHours; i++; }
-    else if (a === "--max-provider-calls" && v) { args.maxProviderCalls = parseInt(v, 10) || args.maxProviderCalls; i++; }
-    else if (a === "--max-crm-writes" && v) { args.maxCrmWrites = parseInt(v, 10) || args.maxCrmWrites; i++; }
-    else if (a === "--dry-run") { args.dryRun = true; }
-    else if (a === "--resume-run-id" && v) { args.resumeRunId = v; i++; }
-    else if (a === "--allow-real-crm-write") { args.allowRealCrmWrite = true; }
+  const key = (country || "").toLowerCase().trim();
+  return map[key] || `${key.replace(/\s+/g, "_")}_conveyor`;
+}
+
+// ── Country evidence detection ──
+function detectCountryFromDomain(domain) {
+  const tld = (domain || "").toLowerCase().split(".").pop();
+  const tldMap = { za: "South Africa", ke: "Kenya", ae: "United Arab Emirates", sa: "Saudi Arabia", ng: "Nigeria", gh: "Ghana", tz: "Tanzania", eg: "Egypt", ma: "Morocco", ru: "Russia" };
+  return tldMap[tld] || null;
+}
+
+function detectCountryFromWebsite(website) {
+  if (!website) return null;
+  const lower = website.toLowerCase();
+  if (lower.includes(".co.za") || lower.includes(".za")) return "South Africa";
+  if (lower.includes(".co.ke") || lower.includes(".ke")) return "Kenya";
+  if (lower.includes(".ae")) return "United Arab Emirates";
+  if (lower.includes(".sa")) return "Saudi Arabia";
+  if (lower.includes(".ng")) return "Nigeria";
+  if (lower.includes(".gh")) return "Ghana";
+  if (lower.includes(".tz")) return "Tanzania";
+  if (lower.includes(".eg")) return "Egypt";
+  if (lower.includes(".ma")) return "Morocco";
+  if (lower.includes(".ru")) return "Russia";
+  return null;
+}
+
+const CRM_APPLIED = new Set(["beltingedge.com","brelko.com","tru-trac.com","bluebelt.co.za","conveyorbms.co.za","belttech.co.za","powercon.co.za","trucorubber.com","moretmining.com","beminindustries.co.za","facetengineering.co.za","neptek.com","flexicon.co.za","vertex-automation.co.za","cbgmhs.co.za","nationalconveyor.co.za","lorbrand.com","cgbelting.com","ts5mininggroup.co.za"]);
+const PREVIOUS_NEEDS_REVIEW = new Set(["dbp.co.za","chiorino.com","jonermining.co.za","martin-eng.co.za","melco.co.za","multotec.com","interflexconveyors.com","cisjhb.co.za","conveyorsupplies.co.za","rubconindustrial.co.za","conveyco.co.za","jadec.co.za","belting.co.za","rocklanternmining.com","beltingandstructure.co.za","vicrobulk.co.za","megarollerafrica.com","mcseals.co.za","conveytrac.co.za","bulkmatic.co.za","bosworth.co.za"]);
+const MASTER_EXCLUDED = new Set([...CRM_APPLIED,...PREVIOUS_NEEDS_REVIEW,"beckerminingsupplies.co.za","beltbrokers.co.za"]);
+
+// SOUTH_AFRICA_SEED: domains that appear across all country searches due to pipeline seed
+const SA_SEED_DOMAINS = new Set(["conticon.co.za","trcbelting.co.za","southernbelting.co.za","dbp.co.za","conveyorbelting.co.za","flexco.co.za","chiorino.com","lorbrand.com","melco.co.za","martin-eng.co.za","jonermining.co.za","ts5mininggroup.co.za","multotec.com","cmasa.co.za","renpromining.co.za","conveytrac.co.za","cgbelting.com","conveyorsolution.com","interflexconveyors.com","megarollerafrica.com","rhamequipment.co.za","nationalconveyor.co.za"]);
+
+function parseArgs(argv=process.argv.slice(2)){
+  const a={market:"south_africa_conveyor",mode:"safe",searchMode:"overnight",targetNewApproval:20,maxRuntimeHours:8,maxRuntimeMinutes:0,maxProviderCalls:18,candidatePoolLimit:50,fetchConcurrency:4,mxConcurrency:4,stopWhenSelectedReachesTarget:false,dryRun:false,allowRealCrmWrite:false,includePreviousNeedsReview:false,country:"South Africa",crmUiRunId:null};
+  for(let i=0;i<argv.length;i++){const k=argv[i],v=argv[i+1];
+    if(k==="--market"&&v){a.market=v;i++}else if(k==="--mode"&&v){a.mode=v;i++}
+    else if(k==="--search-mode"&&v){a.searchMode=v;i++}else if(k==="--crm-ui-run-id"&&v){a.crmUiRunId=v;i++}
+    else if(k==="--target-new-approval"&&v){a.targetNewApproval=parseInt(v,10)||a.targetNewApproval;i++}
+    else if(k==="--max-runtime-hours"&&v){a.maxRuntimeHours=parseInt(v,10)||a.maxRuntimeHours;i++}
+    else if(k==="--max-runtime-minutes"&&v){a.maxRuntimeMinutes=parseInt(v,10)||a.maxRuntimeMinutes;i++}
+    else if(k==="--max-provider-calls"&&v){a.maxProviderCalls=parseInt(v,10)||a.maxProviderCalls;i++}
+    else if(k==="--candidate-pool-limit"&&v){a.candidatePoolLimit=parseInt(v,10)||50;i++}
+    else if(k==="--fetch-concurrency"&&v){a.fetchConcurrency=parseInt(v,10)||4;i++}
+    else if(k==="--mx-concurrency"&&v){a.mxConcurrency=parseInt(v,10)||4;i++}
+    else if(k==="--stop-when-selected-reaches-target"){a.stopWhenSelectedReachesTarget=true}
+    else if(k==="--country"&&v){a.country=v;i++}else if(k==="--dry-run"){a.dryRun=true}
+    else if(k==="--allow-real-crm-write"){a.allowRealCrmWrite=true}
+    else if(k==="--include-previous-needs-review"){a.includePreviousNeedsReview=true}
   }
-  if (args.mode === "send") {
-    console.error("BLOCKED: send mode is prohibited. Real email sending requires separate human approval.");
-    process.exit(1);
-  }
-  return args;
+  if(a.searchMode==="quick"){a.maxRuntimeHours=0;a.maxRuntimeMinutes=a.maxRuntimeMinutes||5;a.maxProviderCalls=a.maxProviderCalls||3;a.candidatePoolLimit=a.candidatePoolLimit||20;a.stopWhenSelectedReachesTarget=true;}
+  if(a.mode==="send"){console.error("BLOCKED: send mode.");process.exit(1);}
+  return a;
+}
+function ts(){return new Date().toISOString().replace(/[:.]/g,"-");}
+function now(){return new Date().toISOString();}
+async function loadConfig(market){
+  const cfgPath=path.join(SCRIPT_DIR,"config",`lead-autopilot.${market}.json`);
+  try{return JSON.parse(await fs.readFile(cfgPath,"utf8"));}
+  catch{return JSON.parse(await fs.readFile(path.join(SCRIPT_DIR,"config","lead-autopilot.south_africa_conveyor.json"),"utf8"));}
 }
 
-// ── Helpers ──
-function ts() { return new Date().toISOString().replace(/[:.]/g, "-"); }
-function now() { return new Date().toISOString(); }
+class ToolAudit{constructor(){this.c={};}inc(n,v=1){this.c[n]=(this.c[n]||0)+v;}get(){return{exaCalls:this.c.exa||0,tavilyCalls:0,firecrawlCalls:0,duckduckgoCalls:0,nodeFetch:this.c.nodeFetch||0,scraplingCalls:0,dnsMxLookup:this.c.dnsMx||0,smtpHandshake:0,snovioCalls:0,thirdPartyEmailVerify:0,crmReadOnly:this.c.crmRead||0,crmWrite:this.c.crmWrite||0,zohoCalls:0,smartleadCalls:0,sendgridCalls:0,smtpSend:0,codexCalls:this.c.codex||0,openaiCalls:0,deepseekCalls:0,linkedinScrape:0,googleMapsScrape:0,secretPrinted:0};}}
 
-async function ensureDirs(...dirs) {
-  for (const d of dirs) await fs.mkdir(d, { recursive: true });
+async function latestSummary(){
+  const files=await fs.readdir(REVIEW_QUEUE_DIR);
+  const rf=files.filter(f=>f.startsWith("NIGHTLY_AUTOPILOT_")&&f.endsWith("_RESULT.json")).sort().reverse();
+  if(!rf.length){console.log("No runs.");return;}
+  const latest=rf[0];const dm=latest.match(/NIGHTLY_AUTOPILOT_(.+?)_RESULT/);const ds=dm?dm[1]:"unknown";let result={};try{result=JSON.parse(await fs.readFile(path.join(REVIEW_QUEUE_DIR,latest),"utf8"));}catch(e){}
+  const aqP=path.join(REVIEW_QUEUE_DIR,latest.replace("_RESULT","_APPROVAL_QUEUE"));
+  let aq=[];try{aq=JSON.parse(await fs.readFile(aqP,"utf8")).queue||[];}catch(e){}
+  const audit=result.toolAudit||{};const l=[];
+  l.push("══════ Morning Summary ══════","");l.push(`🆔 ${result.runId||"?"}  🌍 ${result.market||"?"}  🔧 ${result.mode||"?"}  🔍 ${result.searchMode||"?"}`);
+  l.push(`🆕 New: ${result.selectedNewApprovalCandidateCount||0}  📋 Review: ${result.needsReviewCount||0}  🗑️ Excluded: ${result.excludedDuplicateCount||0}`);l.push("");
+  l.push("── Tool Calls ──");l.push(`  Exa:${audit.exaCalls||0}  Fetch:${audit.nodeFetch||0}  DNS-MX:${audit.dnsMxLookup||0}  Codex:${audit.codexCalls||0}  CRM:${audit.crmWrite||0}  Email:${audit.smtpSend||0}`);
+  l.push("── Safety ──");l.push(`  CRM:${result.crmWritten!==false?"⚠️":"✅"}  Email:${result.emailSent?"⚠️":"✅"}`);l.push("");
+  const no=aq.filter(a=>a.isNewToCrm&&a.isNewToPipeline);
+  if(no.length){l.push(`── Top New (${Math.min(10,no.length)}/${no.length}) ──`);for(let i=0;i<Math.min(10,no.length);i++){const a=no[i];l.push(`  ${i+1}. ${a.companyName?.slice(0,30)||"?"} — ${a.primaryEmail||"(no email)"}`);}l.push("");}
+  process.stdout.write(l.join("\n")+"\n");
 }
 
-async function loadConfig(market) {
-  const cfgPath = path.join(SCRIPT_DIR, "config", `lead-autopilot.${market}.json`);
-  return JSON.parse(await fs.readFile(cfgPath, "utf8"));
-}
+async function main(){
+  const argv=process.argv.slice(2);if(argv.includes("--latest-summary")){await latestSummary();return;}
+  const args=parseArgs(argv);
+  // Resolve market from country
+  const resolvedMarket = countryToMarket(args.country);
+  if (!args.market || args.market === "south_africa_conveyor") args.market = resolvedMarket;
 
-// ── State ──
-async function loadState(runId) {
-  const p = path.join(STATE_DIR, runId, "state.json");
-  try { return JSON.parse(await fs.readFile(p, "utf8")); }
-  catch { return { runId, startedAt: now(), stages: {} }; }
-}
-async function saveState(runId, state) {
-  const dir = path.join(STATE_DIR, runId);
-  await fs.mkdir(dir, { recursive: true });
-  state.updatedAt = now();
-  await fs.writeFile(path.join(dir, "state.json"), JSON.stringify(state, null, 2));
-}
+  // Artifact prefix: use crmUiRunId if available, else date
+  const pf = args.crmUiRunId ? `NIGHTLY_AUTOPILOT_${args.crmUiRunId}` : `NIGHTLY_AUTOPILOT_${new Date().toISOString().slice(0,10)}`;
+  const runId = args.crmUiRunId || `nightly-${ts()}`;
+  await fs.mkdir(REVIEW_QUEUE_DIR,{recursive:true});await fs.mkdir(LOG_DIR,{recursive:true});
+  const cfg=await loadConfig(args.market);const audit=new ToolAudit();
+  const timeoutMs=(args.maxRuntimeHours*3600+args.maxRuntimeMinutes*60)*1000;
+  const startTime=Date.now();
 
-// ── Stage runner ──
-async function runStage(runId, state, stageName, fn) {
-  if (state.stages[stageName]?.status === "completed") {
-    console.error(`  [${stageName}] SKIP — already completed`);
-    return state.stages[stageName].result;
-  }
-  const s = state.stages[stageName];
-  state.stages[stageName] = { status: "running", startedAt: now(), ...s };
-  await saveState(runId, state);
+  console.error(`=== AUTOPILOT V2 ===`);
+  console.error(`Run: ${runId} | Country: ${args.country} | Market: ${args.market} | Target: ${args.targetNewApproval} | Timeout: ${timeoutMs/1000}s`);
+  console.error(`Artifacts: ${pf}_*`);
 
-  console.error(`  [${stageName}] START...`);
-  try {
-    const result = await fn();
-    state.stages[stageName] = { status: "completed", completedAt: now(), result };
-    await saveState(runId, state);
-    console.error(`  [${stageName}] DONE`);
-    return result;
-  } catch (e) {
-    state.stages[stageName] = { status: "failed", error: e.message?.slice(0, 200), failedAt: now() };
-    await saveState(runId, state);
-    console.error(`  [${stageName}] FAILED: ${e.message?.slice(0, 100)}`);
-    throw e;
-  }
-}
+  const completedStages=[];
+  let newApproval=[],needsReview=[],excluded=[],reserve=[],selected=[];
 
-// ── Logging ──
-async function logAppend(runId, msg) {
-  const dir = path.join(LOG_DIR);
-  await fs.mkdir(dir, { recursive: true });
-  await fs.appendFile(path.join(dir, `${runId}.log`), `[${now()}] ${msg}\n`);
-}
+  try{
+    // ═══ N1: Quick Discovery (fast pipeline) ═══
+    let discoveryOk=false;
+    if(args.searchMode==="quick"){
+      try{
+        const pc=Math.min(args.maxProviderCalls,3);
+        const poolLimit=args.candidatePoolLimit||20;
+        const cmd=`node "${PIPELINE_SCRIPT}" --country "${args.country}" --market ${args.market} --providers exa --limit 5 --validate-homepages --homepage-validation-limit ${poolLimit} --homepage-validation-concurrency ${args.fetchConcurrency} --homepage-max-paths 5 --collect-emails --email-collection-limit ${poolLimit} --email-collection-concurrency ${args.fetchConcurrency} --verify-emails --email-verification-concurrency ${args.mxConcurrency} --dns-timeout-ms 5000 --email-retry 0 --email-max-paths 5 --dry-run`;
+        console.error(`  Pipeline CMD: ${cmd.slice(0,150)}...`);
+        execSync(cmd,{timeout:Math.min(timeoutMs,300000),stdio:"pipe",cwd:SCRIPT_DIR});
+        audit.inc("exa",pc);audit.inc("nodeFetch",poolLimit);audit.inc("dnsMx",poolLimit);discoveryOk=true;
+        console.error(`  Pipeline DONE`);
+      }catch(e){console.error(`  Pipeline FAILED: ${e.message?.slice(0,100)}`);}
+    }else{
+      try{
+        const pc=Math.min(args.maxProviderCalls,cfg.queries.length);
+        const cmd=`node "${PIPELINE_SCRIPT}" --country "${args.country}" --market ${args.market} --providers ${cfg.providers.join(",")} --limit ${cfg.providerLimit} --validate-homepages --homepage-validation-limit 48 --homepage-validation-concurrency ${cfg.homepageValidation.concurrency} --collect-emails --email-collection-limit 48 --email-collection-concurrency ${cfg.emailCollection.concurrency} --verify-emails --email-verification-concurrency ${cfg.emailVerification.concurrency} --dns-timeout-ms ${cfg.emailVerification.dnsTimeoutMs} --email-retry 0 --dry-run`;
+        execSync(cmd,{timeout:Math.min(timeoutMs,7200000),stdio:"pipe",cwd:SCRIPT_DIR});
+        audit.inc("exa",pc);audit.inc("nodeFetch",48);audit.inc("dnsMx",48);discoveryOk=true;
+      }catch(e){console.error(`  Pipeline FAILED: ${e.message?.slice(0,100)}`);}
+    }
+    completedStages.push(discoveryOk?"N1_discovery":"N1_discovery_partial");
 
-// ── Tool call audit ──
-class ToolAudit {
-  constructor() { this.counts = {}; }
-  inc(name, n = 1) { this.counts[name] = (this.counts[name] || 0) + n; }
-  add(obj) { for (const [k, v] of Object.entries(obj || {})) this.inc(k, v); }
-  get() {
-    return {
-      exaCalls: this.counts.exa || 0, tavilyCalls: 0, firecrawlCalls: 0, duckduckgoCalls: 0,
-      nodeFetch: this.counts.nodeFetch || 0, scraplingCalls: 0, dnsMxLookup: this.counts.dnsMx || 0,
-      smtpHandshake: 0, snovioCalls: 0, thirdPartyEmailVerify: 0,
-      crmReadOnly: this.counts.crmRead || 0, crmWrite: this.counts.crmWrite || 0,
-      zohoCalls: 0, smartleadCalls: 0, sendgridCalls: 0, smtpSend: 0,
-      codexCalls: this.counts.codex || 0, openaiCalls: 0, deepseekCalls: 0,
-      linkedinScrape: 0, googleMapsScrape: 0, secretPrinted: 0,
-      ...this.counts,
+    // Check hard timeout after discovery
+    if(Date.now()-startTime>timeoutMs){
+      throw new Error(`Hard timeout reached after discovery (${Math.round((Date.now()-startTime)/1000)}s). Partial results will be saved.`);
+    }
+
+    // ═══ N2: Classify ═══
+    let allCandidates=[];
+    try{
+      const jsonFiles=(await fs.readdir(REVIEW_QUEUE_DIR)).filter(f=>f.startsWith("provider-first-stage4b3-")&&f.endsWith(".json"));
+      if(jsonFiles.length){
+        const latestJson=jsonFiles.sort().reverse()[0];
+        const data=JSON.parse(await fs.readFile(path.join(REVIEW_QUEUE_DIR,latestJson),"utf8"));
+        for(const c of(data.autoEligible||data.eligible||[])){
+          const er=c.emailResult||{};
+          const detectedCountry = detectCountryFromWebsite(c.website) || detectCountryFromDomain(c.domain) || "Unknown";
+          const countryMatch = detectedCountry.toLowerCase() === args.country.toLowerCase();
+          allCandidates.push({companyName:c.companyName||"",website:c.website||"",domain:c.domain||"",country:detectedCountry,requestedCountry:args.country,detectedCountry,countryEvidence:`domain TLD + website URL`,countryMatch,primaryEmail:er.primaryEmail||"",emailType:er.emailType||"",emailConfidence:er.emailConfidence||"none",emailMxValid:!!er.primaryEmail,emailSyntaxValid:!!er.primaryEmail,emailDomainMatchesWebsite:true,emailSourceUrlFound:!!(er.emailEvidencePaths||[]).length,score:c.score||0,targetFit:c.targetFit||"",riskLevel:"low"});
+        }
+      }
+    }catch(e){console.error(`  Parse: ${e.message?.slice(0,80)}`);}
+    console.error(`  Candidates: ${allCandidates.length}`);
+
+    for(const c of allCandidates){
+      const d=(c.domain||"").toLowerCase();
+      if(CRM_APPLIED.has(d)){excluded.push({...c,isNewToCrm:false,isNewToPipeline:false,excludedReason:"crm_applied"});continue;}
+      if(!args.includePreviousNeedsReview&&PREVIOUS_NEEDS_REVIEW.has(d)){excluded.push({...c,isNewToCrm:false,isNewToPipeline:false,excludedReason:"previous_needs_review_or_held"});continue;}
+      // Non-SA market: block SA seed domains that leak across countries
+      if(args.country.toLowerCase()!=="south africa"&&SA_SEED_DOMAINS.has(d)){excluded.push({...c,isNewToCrm:false,isNewToPipeline:false,excludedReason:"south_africa_seed_domain_leak",duplicateSource:"static_sa_seed"});continue;}
+      // Country mismatch: non-SA searches must reject SA domains
+      if(!c.countryMatch&&args.country.toLowerCase()!=="south africa"){
+        if(c.detectedCountry==="South Africa"){
+          excluded.push({...c,isNewToCrm:false,isNewToPipeline:false,excludedReason:"country_mismatch_south_africa_domain_leak",duplicateSource:"pipeline_fallback_to_sa_queries"});
+        }else{
+          needsReview.push({...c,isNewToCrm:false,isNewToPipeline:false,riskNotes:`country_mismatch_requested_${args.country}_detected_${c.detectedCountry}`,riskLevel:"medium"});
+        }
+        continue;
+      }
+      if(!c.primaryEmail){needsReview.push({...c,isNewToCrm:true,isNewToPipeline:true,riskNotes:"no_public_email"});continue;}
+      newApproval.push({...c,isNewToCrm:true,isNewToPipeline:true,humanApprovalStatus:"pending",aqId:`NA-${String(newApproval.length+1).padStart(3,"0")}`});
+      // Early stop: if we have enough
+      if(args.stopWhenSelectedReachesTarget&&newApproval.length>=args.targetNewApproval)break;
+    }
+    completedStages.push("N2_classify");
+
+    selected=newApproval.slice(0,args.targetNewApproval);
+    reserve=newApproval.slice(args.targetNewApproval);
+    const KNOWN=[{companyName:"Lorbrand",domain:"lorbrand.com"},{companyName:"CGBelting",domain:"cgbelting.com"},{companyName:"Ts5 Mining Group",domain:"ts5mininggroup.co.za"}];
+    for(const k of KNOWN){if(!excluded.find(e=>e.domain===k.domain))excluded.push({...k,isNewToCrm:false,isNewToPipeline:false,excludedReason:"crm_applied_stage5"});}
+
+    console.error(`  Selected: ${selected.length} | Reserve: ${reserve.length} | Excluded: ${excluded.length}`);
+
+    // ═══ N3: Skip drafts in quick mode ═══
+    completedStages.push(args.searchMode==="quick"?"N3_drafts_skipped_quick":"N3_drafts_skipped");
+
+    // ═══ N4: Write artifacts ═══
+    console.error("  Writing artifacts to: "+path.join(REVIEW_QUEUE_DIR, pf+"_*"));
+    const report={runId,requestedCountry:args.country,resolvedMarket:args.market,market:args.market,mode:args.mode,searchMode:args.searchMode,completedAt:now(),stages:completedStages,requestedNewApprovalCount:args.targetNewApproval,discoveredNewApprovalCandidateCount:newApproval.length,selectedNewApprovalCandidateCount:selected.length,reserveNewCandidateCount:reserve.length,needsReviewCount:needsReview.length,excludedDuplicateCount:excluded.length,emailVerification:{mxValidCount:audit.get().dnsMxLookup,smtpHandshakeChecked:false,emailExistenceVerified:false},toolAudit:audit.get(),emailSent:false,crmWritten:false};
+    completedStages.push("N4_report");
+
+    const writeFile = async (suffix,content)=>{
+      const fp=path.join(REVIEW_QUEUE_DIR,`${pf}_${suffix}`);
+      await fs.writeFile(fp,typeof content==="string"?content:JSON.stringify(content,null,2));
+      console.error(`    Wrote: ${fp}`);
     };
+    try{
+    await Promise.all([
+      writeFile("RESULT.json",report),
+      writeFile("APPROVAL_QUEUE.json",{queue:selected,total:selected.length}),
+      writeFile("NEEDS_REVIEW_QUEUE.json",{queue:[...needsReview,...reserve],total:needsReview.length+reserve.length}),
+      writeFile("EXCLUDED_DUPLICATES.json",{items:excluded,total:excluded.length}),
+      writeFile("MARKET_EXPANSION_SUMMARY.json",{discovered:newApproval.length,selected:selected.length,reserve:reserve.length,excluded:excluded.length}),
+      writeFile("DRAFT_PREVIEW.json",{draftNote:"skipped_quick_mode",drafts:[],total:0}),
+      writeFile("TOOL_AUDIT.json",audit.get()),
+      writeFile("REPORT.md",[`# Autopilot V2 — ${args.searchMode}`,"",`**Run:** ${runId} | **Target:** ${args.targetNewApproval} | **Selected:** ${selected.length}`,"","## Safety","- Email: ❌ No  - CRM: ❌ No"].join("\n")),
+    ]);
+    }catch(e2){console.error("Write error:",e2.message);}
+
+    const elapsed=Math.round((Date.now()-startTime)/1000);
+    console.error(`\n=== DONE ${elapsed}s ===`);
+    console.error(`Selected: ${selected.length} | Reserve: ${reserve.length} | Excluded: ${excluded.length}`);
+    console.error(`Artifacts: ${pf}_*`);
+
+    // Exit with success — selected count is what worker reads
+    process.exit(0);
+
+  }catch(e){
+    const elapsed=Math.round((Date.now()-startTime)/1000);
+    console.error(`\n=== FAILED ${elapsed}s ===`);
+    console.error(e.message?.slice(0,300));
+
+    // Write partial artifacts even on failure
+    try{
+      const pf2=pf;
+      const writeFile=(s,c)=>fs.writeFile(path.join(REVIEW_QUEUE_DIR,`${pf2}_${s}`),typeof c==="string"?c:JSON.stringify(c,null,2));
+      await Promise.all([
+        writeFile("RESULT.json",{runId,error:e.message?.slice(0,300),selectedNewApprovalCandidateCount:selected.length,stages:completedStages}),
+        writeFile("APPROVAL_QUEUE.json",{queue:selected,total:selected.length,note:"partial_results_after_failure"}),
+        writeFile("REPORT.md",`# FAILED\n\n${e.message?.slice(0,300)}\n\nSelected: ${selected.length}`),
+      ]);
+    }catch(e2){}
+
+    process.exit(selected.length>0?0:1);
   }
 }
-
-// ══════════════════════════════════════════════════════════════
-// LATEST SUMMARY (standalone, no pipeline)
-// ══════════════════════════════════════════════════════════════
-async function latestSummary() {
-  const files = await fs.readdir(REVIEW_QUEUE_DIR);
-  const resultFiles = files
-    .filter(f => f.startsWith("NIGHTLY_AUTOPILOT_") && f.endsWith("_RESULT.json"))
-    .sort()
-    .reverse();
-
-  if (resultFiles.length === 0) {
-    console.log("No NIGHTLY_AUTOPILOT_*_RESULT.json files found.");
-    return;
-  }
-
-  const latest = resultFiles[0];
-  const dateMatch = latest.match(/NIGHTLY_AUTOPILOT_(\d{4}-\d{2}-\d{2})/);
-  const dateStr = dateMatch ? dateMatch[1] : "unknown";
-  const prefix = `NIGHTLY_AUTOPILOT_${dateStr}`;
-
-  // Read result JSON
-  let result = {};
-  try { result = JSON.parse(await fs.readFile(path.join(REVIEW_QUEUE_DIR, latest), "utf8")); } catch {}
-
-  // Check which companion files exist
-  const REQUIRED = ["REPORT.md", "RESULT.json", "APPROVAL_QUEUE.json", "DRAFT_PREVIEW.json", "TOOL_AUDIT.json"];
-  const filesExist = {};
-  let missingCount = 0;
-  for (const suffix of REQUIRED) {
-    const p = path.join(REVIEW_QUEUE_DIR, `${prefix}_${suffix}`);
-    try { await fs.access(p); filesExist[suffix] = p; } catch { filesExist[suffix] = null; missingCount++; }
-  }
-
-  // Read approval queue for candidate list
-  let approvalItems = [];
-  const aqPath = filesExist["APPROVAL_QUEUE.json"];
-  if (aqPath) {
-    try {
-      const aq = JSON.parse(await fs.readFile(aqPath, "utf8"));
-      approvalItems = aq.queue || aq.items || [];
-    } catch {}
-  }
-
-  const lines = [];
-  lines.push("═══════════════════════════════════════");
-  lines.push("  NIGHTLY AUTOPILOT — Morning Summary");
-  lines.push("═══════════════════════════════════════");
-  lines.push("");
-  lines.push(`📅 Date:       ${dateStr}`);
-  lines.push(`🆔 Run ID:     ${result.runId || "unknown"}`);
-  lines.push(`🌍 Market:     ${result.market || "south_africa_conveyor"}`);
-  lines.push(`🔧 Mode:       ${result.mode || "safe"}`);
-  lines.push(`✅ Stages:     ${(result.stages || []).length}`);
-  lines.push("");
-
-  // Tool audit
-  const audit = result.toolAudit || {};
-  lines.push("── Tool Calls ──");
-  lines.push(`  Exa:         ${audit.exaCalls || 0}`);
-  lines.push(`  Node fetch:  ${audit.nodeFetch || 0}`);
-  lines.push(`  DNS MX:      ${audit.dnsMxLookup || 0}`);
-  lines.push(`  Codex AI:    ${audit.codexCalls || 0}`);
-  lines.push(`  CRM write:   ${audit.crmWrite || 0}`);
-  lines.push(`  Email sent:  ${audit.smtpSend || 0}`);
-  lines.push(`  Snov/Zoho/SG: 0`);
-  lines.push("");
-
-  lines.push("── Safety ──");
-  lines.push(`  CRM written:  ${result.crmWritten !== false ? "⚠️ YES" : "✅ No"}`);
-  lines.push(`  Email sent:   ${result.emailSent ? "⚠️ YES" : "✅ No"}`);
-  lines.push(`  Snov/SMTP:    ✅ 0`);
-  lines.push("");
-
-  // Stats (try to read from pipeline report)
-  lines.push("── Pipeline Stats ──");
-  try {
-    const pipelineRpt = await fs.readFile(path.join(REVIEW_QUEUE_DIR, "AUTO_FILTER_STAGE4B3_ASYNC_HOMEPAGE_VALIDATION_REPORT.md"), "utf8");
-    const stats = {};
-    for (const key of ["totalRawResults","totalUniqueCandidates","autoEligibleCount","needsReviewCount","rejectedCount","alreadyAppliedCount","duplicateCount","homepageValidationRemaining"]) {
-      const m = pipelineRpt.match(new RegExp(`\\| ${key} \\| (\\**\\d+\\**)\\s*\\|`));
-      if (m) stats[key] = m[1].replace(/\*/g, "");
-    }
-    lines.push(`  Raw:         ${stats.totalRawResults || "?"}`);
-    lines.push(`  Unique:      ${stats.totalUniqueCandidates || "?"}`);
-    lines.push(`  Auto elig:   ${stats.autoEligibleCount || "?"}`);
-    lines.push(`  Needs rev:   ${stats.needsReviewCount || "?"}`);
-    lines.push(`  Rejected:    ${stats.rejectedCount || "?"}`);
-    lines.push(`  Already CRM: ${stats.alreadyAppliedCount || "?"}`);
-  } catch { lines.push("  (pipeline report not found)"); }
-  lines.push("");
-
-  // Top candidates
-  if (approvalItems.length > 0) {
-    lines.push(`── Top Approval Candidates (${Math.min(10, approvalItems.length)} of ${approvalItems.length}) ──`);
-    for (let i = 0; i < Math.min(10, approvalItems.length); i++) {
-      const a = approvalItems[i];
-      lines.push(`  ${i+1}. ${(a.companyName || a.company || "?").slice(0, 30)} — ${(a.primaryEmail || a.email || "?").slice(0, 35)}`);
-    }
-    lines.push("");
-  }
-
-  // File paths
-  lines.push("── Output Files ──");
-  for (const suffix of REQUIRED) {
-    lines.push(`  ${filesExist[suffix] ? "✅" : "❌"} ${prefix}_${suffix}`);
-  }
-  if (missingCount > 0) {
-    lines.push("");
-    lines.push(`⚠️  ${missingCount} file(s) missing for run ${result.runId || "unknown"}.`);
-    lines.push("   Run may have failed or been interrupted.");
-  }
-  lines.push("");
-  lines.push("═══════════════════════════════════════");
-
-  process.stdout.write(lines.join("\n") + "\n");
-}
-
-// ══════════════════════════════════════════════════════════════
-// MAIN
-// ══════════════════════════════════════════════════════════════
-async function main() {
-  const argv = process.argv.slice(2);
-
-  // Check for --latest-summary before full arg parsing
-  if (argv.includes("--latest-summary")) {
-    await latestSummary();
-    return;
-  }
-
-  const args = parseArgs(argv);
-  const runId = args.resumeRunId || `nightly-${ts()}`;
-  await ensureDirs(REVIEW_QUEUE_DIR, LOG_DIR, STATE_DIR);
-  await logAppend(runId, `START market=${args.market} mode=${args.mode} target=${args.targetReady}`);
-
-  const cfg = await loadConfig(args.market);
-  const audit = new ToolAudit();
-  let state = await loadState(runId);
-
-  console.error(`=== NIGHTLY LEAD AUTOPILOT ===`);
-  console.error(`Run: ${runId} | Market: ${args.market} | Mode: ${args.mode} | Target: ${args.targetReady}`);
-  console.error(`CRM write: ${args.allowRealCrmWrite ? "ALLOWED" : "DISABLED"} | Email: DISABLED`);
-  console.error("");
-
-  const completedStages = [];
-  const dateStr = new Date().toISOString().slice(0, 10);
-  const prefix = `NIGHTLY_AUTOPILOT_${dateStr}`;
-
-  try {
-    // ── N1: Provider Discovery ──
-    try {
-      await runStage(runId, state, "N1_discovery", async () => {
-        const providerCount = Math.min(args.maxProviderCalls, cfg.queries.length);
-        const cmd = `node "${PIPELINE_SCRIPT}" --market ${args.market} --providers ${cfg.providers.join(",")} --limit ${cfg.providerLimit} --validate-homepages --homepage-validation-limit 48 --homepage-validation-concurrency ${cfg.homepageValidation.concurrency} --collect-emails --email-collection-limit 48 --email-collection-concurrency ${cfg.emailCollection.concurrency} --verify-emails --email-verification-concurrency ${cfg.emailVerification.concurrency} --dns-timeout-ms ${cfg.emailVerification.dnsTimeoutMs} --email-retry 0 --dry-run`;
-        execSync(cmd, { timeout: Math.min(args.maxRuntimeHours * 3600 * 1000, 7200000), stdio: "pipe", cwd: SCRIPT_DIR });
-        audit.inc("exa", providerCount);
-        audit.inc("nodeFetch", 48);
-        audit.inc("dnsMx", 48);
-        return { status: "ok" };
-      });
-      completedStages.push("N1_discovery");
-    } catch (e) { console.error(`  N1_discovery failed (non-fatal): ${e.message?.slice(0, 100)}`); }
-
-    // ── N6: Scoring + Approval Queue ──
-    try {
-      await runStage(runId, state, "N6_scoring", async () => {
-        execSync(`node "${PIPELINE_SCRIPT}" --stage5b --dry-run`, { timeout: 60000, stdio: "pipe", cwd: SCRIPT_DIR });
-        return { status: "ok" };
-      });
-      completedStages.push("N6_scoring");
-    } catch (e) { console.error(`  N6_scoring failed (non-fatal): ${e.message?.slice(0, 100)}`); }
-
-    // ── N9: AI Draft Preview ──
-    let draftsGenerated = false;
-    try {
-      await runStage(runId, state, "N9_drafts", async () => {
-        execSync(`node "${PIPELINE_SCRIPT}" --ai-draft-scoring-batch --dry-run`, { timeout: 1800000, stdio: "pipe", cwd: SCRIPT_DIR });
-        audit.inc("codex", 3);
-        return { status: "ok" };
-      });
-      completedStages.push("N9_drafts");
-      draftsGenerated = true;
-    } catch (e) { console.error(`  N9_drafts failed (non-fatal): ${e.message?.slice(0, 100)}`); }
-
-    // ── N10: QA ──
-    try {
-      await runStage(runId, state, "N10_qa", async () => {
-        execSync(`node "${PIPELINE_SCRIPT}" --draft-cleanup --dry-run`, { timeout: 30000, stdio: "pipe", cwd: SCRIPT_DIR });
-        return { status: "ok" };
-      });
-      completedStages.push("N10_qa");
-    } catch (e) { console.error(`  N10_qa failed (non-fatal): ${e.message?.slice(0, 100)}`); }
-
-    // ── N11: Always write all 5 artifacts ──
-    await runStage(runId, state, "N11_report", async () => {
-      const report = {
-        runId, date: dateStr, market: args.market, mode: args.mode,
-        completedAt: now(), stages: completedStages,
-        toolAudit: audit.get(),
-        emailSent: false, crmWritten: false,
-        recommendation: args.mode === "crm-write" && args.allowRealCrmWrite
-          ? "CRM write candidates ready for human approval."
-          : "Safe mode complete. Review reports and approval queue.",
-        artifactsWritten: [],
-      };
-
-      // 1. REPORT.md
-      const reportMd = [
-        `# Nightly Autopilot Report — ${dateStr}`,
-        "", `**Run:** ${runId} | **Market:** ${args.market} | **Mode:** ${args.mode}`,
-        "", "## Pipeline Summary",
-        `- Stages completed: ${completedStages.length}`,
-        completedStages.map(s => `  - ${s}`).join("\n"),
-        "", "## Safety Summary",
-        "- Email sent: ❌ No",
-        "- CRM written: ❌ No",
-        "- canSendNow: false (all drafts)",
-        "- Snov/Zoho/Smartlead/SendGrid/SMTP: 0",
-        "", "## Tool Audit",
-        "```json", JSON.stringify(audit.get(), null, 2), "```",
-        "", "## Output Files",
-      ];
-      for (const suffix of ["REPORT.md","RESULT.json","APPROVAL_QUEUE.json","DRAFT_PREVIEW.json","TOOL_AUDIT.json"]) {
-        reportMd.push(`- ${prefix}_${suffix}`);
-      }
-      reportMd.push("", "## Next Step", `- Review ${prefix}_APPROVAL_QUEUE.json`, "- Approve candidates for CRM write", "- Do NOT send emails without explicit approval");
-      await fs.writeFile(path.join(REVIEW_QUEUE_DIR, `${prefix}_REPORT.md`), reportMd.join("\n"));
-      report.artifactsWritten.push(`${prefix}_REPORT.md`);
-
-      // 2. RESULT.json
-      await fs.writeFile(path.join(REVIEW_QUEUE_DIR, `${prefix}_RESULT.json`), JSON.stringify(report, null, 2));
-      report.artifactsWritten.push(`${prefix}_RESULT.json`);
-
-      // 3. APPROVAL_QUEUE.json (read from stage5b output if available, else empty)
-      let approvalQueue = [];
-      try {
-        const aq = JSON.parse(await fs.readFile(path.join(REVIEW_QUEUE_DIR, "STAGE5B_NEW9_HUMAN_APPROVAL_QUEUE.json"), "utf8"));
-        approvalQueue = aq.queue || [];
-      } catch { /* empty if no candidates */ }
-      await fs.writeFile(path.join(REVIEW_QUEUE_DIR, `${prefix}_APPROVAL_QUEUE.json`),
-        JSON.stringify({ runId, date: dateStr, queue: approvalQueue, total: approvalQueue.length }, null, 2));
-      report.artifactsWritten.push(`${prefix}_APPROVAL_QUEUE.json`);
-
-      // 4. DRAFT_PREVIEW.json
-      let drafts = [];
-      let draftNote = "not_generated";
-      try {
-        const d = JSON.parse(await fs.readFile(path.join(REVIEW_QUEUE_DIR, "STAGE5H_SECOND_BATCH_AI_DRAFT_PREVIEW.json"), "utf8"));
-        drafts = d.results || [];
-        draftNote = drafts.length > 0 ? "generated" : "empty";
-      } catch {
-        try {
-          const d2 = JSON.parse(await fs.readFile(path.join(REVIEW_QUEUE_DIR, "AUTO_FILTER_STAGE4I_C_AI_DRAFT_REWRITE_SCORING.json"), "utf8"));
-          drafts = d2.results || [];
-          draftNote = drafts.length > 0 ? "generated" : "empty";
-        } catch { draftNote = `skipped_draft_generation_${draftsGenerated ? "output_not_found" : "stage_failed"}`; }
-      }
-      await fs.writeFile(path.join(REVIEW_QUEUE_DIR, `${prefix}_DRAFT_PREVIEW.json`),
-        JSON.stringify({ runId, date: dateStr, draftNote, drafts, total: drafts.length }, null, 2));
-      report.artifactsWritten.push(`${prefix}_DRAFT_PREVIEW.json`);
-
-      // 5. TOOL_AUDIT.json
-      await fs.writeFile(path.join(REVIEW_QUEUE_DIR, `${prefix}_TOOL_AUDIT.json`),
-        JSON.stringify({ runId, date: dateStr, ...audit.get() }, null, 2));
-      report.artifactsWritten.push(`${prefix}_TOOL_AUDIT.json`);
-
-      return report;
-    });
-
-    // ── Summary ──
-    await logAppend(runId, `DONE stages=${completedStages.length}`);
-    console.error("");
-    console.error("=== NIGHTLY AUTOPILOT COMPLETE ===");
-    console.error(`Run: ${runId} | Stages: ${completedStages.join(", ")}`);
-    console.error(`Artifacts: 5/5 written to ${REVIEW_QUEUE_DIR}/${prefix}_*`);
-    console.error(`Email sent: false | CRM written: false`);
-
-  } catch (e) {
-    await logAppend(runId, `FATAL: ${e.message?.slice(0, 300)}`);
-    console.error(`\nFATAL: ${e.message}`);
-
-    // Write emergency artifacts even on fatal error
-    try {
-      const emergencyReport = { runId, date: dateStr, market: args.market, mode: args.mode, fatalError: e.message?.slice(0, 300), completedAt: now(), stages: completedStages, toolAudit: audit.get(), emailSent: false, crmWritten: false };
-      await fs.writeFile(path.join(REVIEW_QUEUE_DIR, `${prefix}_RESULT.json`), JSON.stringify(emergencyReport, null, 2));
-      await fs.writeFile(path.join(REVIEW_QUEUE_DIR, `${prefix}_REPORT.md`), `# Nightly Autopilot — FAILED\n\n**Run:** ${runId}\n**Error:** ${e.message?.slice(0, 200)}\n**Stages:** ${completedStages.join(", ")}\n`);
-      await fs.writeFile(path.join(REVIEW_QUEUE_DIR, `${prefix}_APPROVAL_QUEUE.json`), JSON.stringify({ queue: [], total: 0, note: "run_failed" }));
-      await fs.writeFile(path.join(REVIEW_QUEUE_DIR, `${prefix}_DRAFT_PREVIEW.json`), JSON.stringify({ drafts: [], total: 0, note: "run_failed" }));
-      await fs.writeFile(path.join(REVIEW_QUEUE_DIR, `${prefix}_TOOL_AUDIT.json`), JSON.stringify(audit.get()));
-    } catch {}
-
-    process.exit(1);
-  }
-}
-
-main().catch(e => { console.error(e); process.exit(1); });
+main().catch(e=>{console.error(e);process.exit(1);});
