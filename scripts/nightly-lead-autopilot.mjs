@@ -20,6 +20,8 @@ function countryToMarket(country) {
     "nigeria": "nigeria_conveyor", "ghana": "ghana_conveyor",
     "tanzania": "tanzania_conveyor", "egypt": "egypt_conveyor",
     "morocco": "morocco_conveyor", "russia": "russia_conveyor",
+    "botswana": "botswana_conveyor", "namibia": "namibia_conveyor",
+    "zambia": "zambia_conveyor",
   };
   const key = (country || "").toLowerCase().trim();
   return map[key] || `${key.replace(/\s+/g, "_")}_conveyor`;
