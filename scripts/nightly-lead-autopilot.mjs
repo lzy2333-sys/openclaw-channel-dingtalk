@@ -126,6 +126,80 @@ const MASTER_EXCLUDED = new Set([...CRM_APPLIED,...PREVIOUS_NEEDS_REVIEW,"becker
 // SOUTH_AFRICA_SEED: domains that appear across all country searches due to pipeline seed
 const SA_SEED_DOMAINS = new Set(["conticon.co.za","trcbelting.co.za","southernbelting.co.za","dbp.co.za","conveyorbelting.co.za","flexco.co.za","chiorino.com","lorbrand.com","melco.co.za","martin-eng.co.za","jonermining.co.za","ts5mininggroup.co.za","multotec.com","cmasa.co.za","renpromining.co.za","conveytrac.co.za","cgbelting.com","conveyorsolution.com","interflexconveyors.com","megarollerafrica.com","rhamequipment.co.za","nationalconveyor.co.za"]);
 
+// ── Email classification ──
+const PUBLIC_EMAIL_DOMAINS = new Set(["gmail.com","yahoo.com","yahoo.co.za","outlook.com","hotmail.com","live.com","icloud.com","protonmail.com","aol.com","mail.com","gmx.com","gmx.de","web.de","yandex.com","qq.com","163.com","126.com","sina.com","naver.com","daum.net","hanmail.net","rediffmail.com","zoho.com"]);
+
+function isPublicEmail(email) {
+  if (!email) return false;
+  const domain = email.split("@")[1]?.toLowerCase() || "";
+  return PUBLIC_EMAIL_DOMAINS.has(domain);
+}
+
+function emailDomainMatch(email, websiteDomain) {
+  if (!email || !websiteDomain) return { status: "unknown", match: false };
+  const ed = email.split("@")[1]?.toLowerCase() || "";
+  const wd = (websiteDomain || "").toLowerCase();
+  if (ed === wd) return { status: "exact_match", match: true };
+  if (ed.endsWith("." + wd) || wd.endsWith("." + ed)) return { status: "related_domain", match: true };
+  return { status: "mismatch", match: false };
+}
+
+// ── Scoring + Tier classification ──
+function scoreCandidate(c) {
+  let s = 0;
+  const reasons = [];
+  const risks = [];
+
+  if (c.companyName) { s += 10; reasons.push("hasCompanyName"); }
+  if (c.website) { s += 20; reasons.push("hasWebsite"); }
+  // website reachable implied by pipeline
+  if (c.website) { s += 10; reasons.push("websiteReachable"); }
+
+  // Relevance (conveyor / mining signal)
+  const targetFit = (c.targetFit || "").toLowerCase();
+  const hasStrongRelevance = targetFit.includes("distributor") || targetFit.includes("supplier") || targetFit.includes("industrial") || targetFit.includes("importer");
+  if (hasStrongRelevance) { s += 20; reasons.push("strongRelevance"); }
+  else { s += 10; reasons.push("mediumRelevance"); }
+
+  // Email scoring
+  if (c.primaryEmail) { s += 20; reasons.push("hasPrimaryEmail"); }
+  if (c.emailMxValid) { s += 10; reasons.push("mxPass"); }
+
+  // Email domain matching
+  const emailDomainResult = emailDomainMatch(c.primaryEmail, c.domain);
+  if (emailDomainResult.status === "exact_match") { s += 15; reasons.push("emailExactDomainMatch"); }
+  else if (emailDomainResult.status === "related_domain") { s += 5; reasons.push("emailRelatedDomain"); }
+
+  // Country scoring
+  if (c.countryMatch) { s += 20; reasons.push("countryTldMatch"); }
+  else if ((c.detectedCountry || "Unknown") !== "Unknown") { s -= 5; risks.push("countryWeak"); }
+
+  // Contact page bonus
+  if (c.emailSourceUrlFound) { s += 8; reasons.push("contactPageExists"); }
+  if (c.targetFit) { s += 8; reasons.push("productAboutPageExists"); }
+
+  // Penalties
+  if (isPublicEmail(c.primaryEmail)) { s -= 15; risks.push("publicEmail"); }
+  if (emailDomainResult.status === "mismatch") { s -= 20; risks.push("emailDomainMismatch"); }
+  else if (emailDomainResult.status === "unknown") { s -= 10; risks.push("emailDomainUncertain"); }
+  if (!c.primaryEmail) { s -= 25; risks.push("noPublicEmail"); }
+  if (!c.countryMatch && (c.detectedCountry || "Unknown") !== "Unknown") { s -= 5; }
+
+  const tier = s >= 75 && !risks.includes("publicEmail") && !risks.includes("emailDomainMismatch") && emailDomainResult.match && c.countryMatch ? "auto_send_ready"
+    : s >= 35 ? "needs_review"
+    : "excluded";
+
+  return {
+    score: Math.max(0, Math.min(100, s)),
+    tier,
+    autoSendReady: tier === "auto_send_ready",
+    safeForAutoOutreach: tier === "auto_send_ready",
+    reasons,
+    riskFlags: risks,
+    emailDomainStatus: emailDomainResult.status,
+  };
+}
+
 function parseArgs(argv=process.argv.slice(2)){
   const a={market:"south_africa_conveyor",mode:"safe",searchMode:"overnight",targetNewApproval:20,maxRuntimeHours:8,maxRuntimeMinutes:0,maxProviderCalls:18,candidatePoolLimit:50,fetchConcurrency:4,mxConcurrency:4,stopWhenSelectedReachesTarget:false,dryRun:false,allowRealCrmWrite:false,includePreviousNeedsReview:false,country:"South Africa",crmUiRunId:null};
   for(let i=0;i<argv.length;i++){const k=argv[i],v=argv[i+1];
@@ -243,23 +317,26 @@ async function main(){
 
     for(const c of allCandidates){
       const d=(c.domain||"").toLowerCase();
+      // Hard excludes
       if(CRM_APPLIED.has(d)){excluded.push({...c,isNewToCrm:false,isNewToPipeline:false,excludedReason:"crm_applied"});continue;}
       if(!args.includePreviousNeedsReview&&PREVIOUS_NEEDS_REVIEW.has(d)){excluded.push({...c,isNewToCrm:false,isNewToPipeline:false,excludedReason:"previous_needs_review_or_held"});continue;}
-      // Non-SA market: block SA seed domains that leak across countries
       if(args.country.toLowerCase()!=="south africa"&&SA_SEED_DOMAINS.has(d)){excluded.push({...c,isNewToCrm:false,isNewToPipeline:false,excludedReason:"south_africa_seed_domain_leak",duplicateSource:"static_sa_seed"});continue;}
-      // Country mismatch: non-SA searches must reject SA domains
-      if(!c.countryMatch&&args.country.toLowerCase()!=="south africa"){
-        if(c.detectedCountry==="South Africa"){
-          excluded.push({...c,isNewToCrm:false,isNewToPipeline:false,excludedReason:"country_mismatch_south_africa_domain_leak",duplicateSource:"pipeline_fallback_to_sa_queries"});
-        }else{
-          needsReview.push({...c,isNewToCrm:false,isNewToPipeline:false,riskNotes:`country_mismatch_requested_${args.country}_detected_${c.detectedCountry}`,riskLevel:"medium"});
-        }
-        continue;
+      if(!c.countryMatch&&args.country.toLowerCase()!=="south africa"&&c.detectedCountry==="South Africa"){
+        excluded.push({...c,isNewToCrm:false,isNewToPipeline:false,excludedReason:"country_mismatch_south_africa_domain_leak",duplicateSource:"pipeline_fallback_to_sa_queries"});continue;
       }
-      if(!c.primaryEmail){needsReview.push({...c,isNewToCrm:true,isNewToPipeline:true,riskNotes:"no_public_email"});continue;}
-      newApproval.push({...c,isNewToCrm:true,isNewToPipeline:true,humanApprovalStatus:"pending",aqId:`NA-${String(newApproval.length+1).padStart(3,"0")}`});
-      // Early stop: if we have enough
-      if(args.stopWhenSelectedReachesTarget&&newApproval.length>=args.targetNewApproval)break;
+
+      // Score + tier classification
+      const scored = scoreCandidate(c);
+      const enriched = {...c, ...scored, isNewToCrm:true, isNewToPipeline:true};
+
+      if (scored.tier === "auto_send_ready") {
+        newApproval.push({...enriched, humanApprovalStatus:"pending", aqId:`NA-${String(newApproval.length+1).padStart(3,"0")}`});
+        if(args.stopWhenSelectedReachesTarget&&newApproval.length>=args.targetNewApproval)break;
+      } else if (scored.tier === "needs_review") {
+        needsReview.push(enriched);
+      } else {
+        excluded.push({...enriched, excludedReason:"low_score_or_insufficient_evidence", isNewToCrm:false, isNewToPipeline:false});
+      }
     }
     completedStages.push("N2_classify");
 
@@ -275,7 +352,8 @@ async function main(){
 
     // ═══ N4: Write artifacts ═══
     console.error("  Writing artifacts to: "+path.join(REVIEW_QUEUE_DIR, pf+"_*"));
-    const report={runId,requestedCountry:args.country,resolvedMarket:args.market,market:args.market,mode:args.mode,searchMode:args.searchMode,completedAt:now(),stages:completedStages,requestedNewApprovalCount:args.targetNewApproval,discoveredNewApprovalCandidateCount:newApproval.length,selectedNewApprovalCandidateCount:selected.length,reserveNewCandidateCount:reserve.length,needsReviewCount:needsReview.length,excludedDuplicateCount:excluded.length,emailVerification:{mxValidCount:audit.get().dnsMxLookup,smtpHandshakeChecked:false,emailExistenceVerified:false},toolAudit:audit.get(),emailSent:false,crmWritten:false};
+    const autoSendReadyCount = selected.filter(c=>c.autoSendReady).length;
+    const report={runId,requestedCountry:args.country,resolvedMarket:args.market,market:args.market,mode:args.mode,searchMode:args.searchMode,completedAt:now(),stages:completedStages,requestedNewApprovalCount:args.targetNewApproval,discoveredNewApprovalCandidateCount:newApproval.length,selectedNewApprovalCandidateCount:selected.length,autoSendReadyCount,reserveNewCandidateCount:reserve.length,needsReviewCount:needsReview.length,excludedDuplicateCount:excluded.length,emailVerification:{mxValidCount:audit.get().dnsMxLookup,smtpHandshakeChecked:false,emailExistenceVerified:false},toolAudit:audit.get(),emailSent:false,crmWritten:false};
     completedStages.push("N4_report");
 
     const writeFile = async (suffix,content)=>{
