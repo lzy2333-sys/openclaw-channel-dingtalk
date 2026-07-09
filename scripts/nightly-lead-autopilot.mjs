@@ -15,13 +15,42 @@ const PIPELINE_SCRIPT = path.join(SCRIPT_DIR, "scripts/provider-first-lead-disco
 // ── Country → Market mapping ──
 function countryToMarket(country) {
   const map = {
+    // Africa
     "south africa": "south_africa_conveyor", "kenya": "kenya_conveyor",
-    "united arab emirates": "uae_conveyor", "saudi arabia": "saudi_arabia_conveyor",
     "nigeria": "nigeria_conveyor", "ghana": "ghana_conveyor",
     "tanzania": "tanzania_conveyor", "egypt": "egypt_conveyor",
-    "morocco": "morocco_conveyor", "russia": "russia_conveyor",
-    "botswana": "botswana_conveyor", "namibia": "namibia_conveyor",
-    "zambia": "zambia_conveyor",
+    "morocco": "morocco_conveyor", "botswana": "botswana_conveyor",
+    "namibia": "namibia_conveyor", "zambia": "zambia_conveyor",
+    "ethiopia": "ethiopia_conveyor", "uganda": "uganda_conveyor",
+    "rwanda": "rwanda_conveyor", "angola": "angola_conveyor",
+    "mozambique": "mozambique_conveyor", "algeria": "algeria_conveyor",
+    "tunisia": "tunisia_conveyor", "senegal": "senegal_conveyor",
+    "côte d'ivoire": "cote_divoire_conveyor", "cote d'ivoire": "cote_divoire_conveyor", "ivory coast": "cote_divoire_conveyor",
+    // Middle East
+    "united arab emirates": "uae_conveyor", "saudi arabia": "saudi_arabia_conveyor",
+    "qatar": "qatar_conveyor", "oman": "oman_conveyor",
+    "kuwait": "kuwait_conveyor", "bahrain": "bahrain_conveyor",
+    "jordan": "jordan_conveyor", "iraq": "iraq_conveyor",
+    "turkey": "turkey_conveyor",
+    // Southeast Asia
+    "indonesia": "indonesia_conveyor", "vietnam": "vietnam_conveyor",
+    "thailand": "thailand_conveyor", "malaysia": "malaysia_conveyor",
+    "philippines": "philippines_conveyor", "singapore": "singapore_conveyor",
+    "cambodia": "cambodia_conveyor", "laos": "laos_conveyor",
+    "myanmar": "myanmar_conveyor", "brunei": "brunei_conveyor",
+    // South America
+    "brazil": "brazil_conveyor", "chile": "chile_conveyor",
+    "peru": "peru_conveyor", "colombia": "colombia_conveyor",
+    "argentina": "argentina_conveyor", "ecuador": "ecuador_conveyor",
+    "bolivia": "bolivia_conveyor", "paraguay": "paraguay_conveyor",
+    "uruguay": "uruguay_conveyor",
+    // Central & South Asia
+    "kazakhstan": "kazakhstan_conveyor", "uzbekistan": "uzbekistan_conveyor",
+    "kyrgyzstan": "kyrgyzstan_conveyor", "tajikistan": "tajikistan_conveyor",
+    "pakistan": "pakistan_conveyor", "bangladesh": "bangladesh_conveyor",
+    "sri lanka": "sri_lanka_conveyor", "nepal": "nepal_conveyor",
+    // Eurasia
+    "russia": "russia_conveyor",
   };
   const key = (country || "").toLowerCase().trim();
   return map[key] || `${key.replace(/\s+/g, "_")}_conveyor`;
@@ -30,22 +59,62 @@ function countryToMarket(country) {
 // ── Country evidence detection ──
 function detectCountryFromDomain(domain) {
   const tld = (domain || "").toLowerCase().split(".").pop();
-  const tldMap = { za: "South Africa", ke: "Kenya", ae: "United Arab Emirates", sa: "Saudi Arabia", ng: "Nigeria", gh: "Ghana", tz: "Tanzania", eg: "Egypt", ma: "Morocco", ru: "Russia" };
+  const tldMap = {
+    za:"South Africa",ke:"Kenya",ae:"United Arab Emirates",sa:"Saudi Arabia",
+    ng:"Nigeria",gh:"Ghana",tz:"Tanzania",eg:"Egypt",ma:"Morocco",
+    bw:"Botswana",na:"Namibia",zm:"Zambia",ru:"Russia",
+    id:"Indonesia",vn:"Vietnam",th:"Thailand",my:"Malaysia",ph:"Philippines",
+    sg:"Singapore",kh:"Cambodia",la:"Laos",mm:"Myanmar",bn:"Brunei",
+    qa:"Qatar",om:"Oman",kw:"Kuwait",bh:"Bahrain",jo:"Jordan",iq:"Iraq",tr:"Turkey",
+    br:"Brazil",cl:"Chile",pe:"Peru",ar:"Argentina",ec:"Ecuador",
+    bo:"Bolivia",py:"Paraguay",uy:"Uruguay",
+    et:"Ethiopia",ug:"Uganda",rw:"Rwanda",ao:"Angola",mz:"Mozambique",
+    dz:"Algeria",tn:"Tunisia",sn:"Senegal",ci:"Côte d'Ivoire",
+    kz:"Kazakhstan",uz:"Uzbekistan",kg:"Kyrgyzstan",tj:"Tajikistan",
+    pk:"Pakistan",bd:"Bangladesh",lk:"Sri Lanka",np:"Nepal",
+  };
   return tldMap[tld] || null;
 }
 
 function detectCountryFromWebsite(website) {
   if (!website) return null;
   const lower = website.toLowerCase();
-  if (lower.includes(".co.za") || lower.includes(".za")) return "South Africa";
-  if (lower.includes(".co.ke") || lower.includes(".ke")) return "Kenya";
-  if (lower.includes(".ae")) return "United Arab Emirates";
-  if (lower.includes(".sa")) return "Saudi Arabia";
-  if (lower.includes(".ng")) return "Nigeria";
-  if (lower.includes(".gh")) return "Ghana";
-  if (lower.includes(".tz")) return "Tanzania";
-  if (lower.includes(".eg")) return "Egypt";
-  if (lower.includes(".ma")) return "Morocco";
+  // Africa
+  if (lower.includes(".co.za")||lower.includes(".za")) return "South Africa";
+  if (lower.includes(".co.ke")||lower.includes(".ke")) return "Kenya";
+  if (lower.includes(".ng")) return "Nigeria"; if (lower.includes(".gh")) return "Ghana";
+  if (lower.includes(".tz")) return "Tanzania"; if (lower.includes(".eg")) return "Egypt";
+  if (lower.includes(".ma")) return "Morocco"; if (lower.includes(".bw")) return "Botswana";
+  if (lower.includes(".na")) return "Namibia"; if (lower.includes(".zm")) return "Zambia";
+  if (lower.includes(".et")) return "Ethiopia"; if (lower.includes(".ug")) return "Uganda";
+  if (lower.includes(".rw")) return "Rwanda"; if (lower.includes(".ao")) return "Angola";
+  if (lower.includes(".mz")) return "Mozambique"; if (lower.includes(".dz")) return "Algeria";
+  if (lower.includes(".tn")) return "Tunisia"; if (lower.includes(".sn")) return "Senegal";
+  if (lower.includes(".ci")) return "Côte d'Ivoire";
+  // Middle East
+  if (lower.includes(".ae")) return "United Arab Emirates"; if (lower.includes(".sa")) return "Saudi Arabia";
+  if (lower.includes(".qa")) return "Qatar"; if (lower.includes(".om")) return "Oman";
+  if (lower.includes(".kw")) return "Kuwait"; if (lower.includes(".bh")) return "Bahrain";
+  if (lower.includes(".jo")) return "Jordan"; if (lower.includes(".iq")) return "Iraq";
+  if (lower.includes(".tr")) return "Turkey";
+  // Southeast Asia
+  if (lower.includes(".id")) return "Indonesia"; if (lower.includes(".vn")) return "Vietnam";
+  if (lower.includes(".th")) return "Thailand"; if (lower.includes(".my")) return "Malaysia";
+  if (lower.includes(".ph")) return "Philippines"; if (lower.includes(".sg")) return "Singapore";
+  if (lower.includes(".kh")) return "Cambodia"; if (lower.includes(".la")) return "Laos";
+  if (lower.includes(".mm")) return "Myanmar"; if (lower.includes(".bn")) return "Brunei";
+  // South America
+  if (lower.includes(".com.co")) return "Colombia"; if (lower.includes(".br")) return "Brazil";
+  if (lower.includes(".cl")) return "Chile"; if (lower.includes(".pe")) return "Peru";
+  if (lower.includes(".ar")) return "Argentina"; if (lower.includes(".ec")) return "Ecuador";
+  if (lower.includes(".bo")) return "Bolivia"; if (lower.includes(".py")) return "Paraguay";
+  if (lower.includes(".uy")) return "Uruguay";
+  // Central & South Asia
+  if (lower.includes(".kz")) return "Kazakhstan"; if (lower.includes(".uz")) return "Uzbekistan";
+  if (lower.includes(".kg")) return "Kyrgyzstan"; if (lower.includes(".tj")) return "Tajikistan";
+  if (lower.includes(".pk")) return "Pakistan"; if (lower.includes(".bd")) return "Bangladesh";
+  if (lower.includes(".lk")) return "Sri Lanka"; if (lower.includes(".np")) return "Nepal";
+  // Eurasia
   if (lower.includes(".ru")) return "Russia";
   return null;
 }
