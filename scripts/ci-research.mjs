@@ -14,9 +14,17 @@
  */
 
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { execFile } from "node:child_process";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import {
+  createMandatoryProviderTelemetry,
+  evaluateRequiredProviderGate,
+  mergeAndDedupeProviderCandidates,
+  recordProviderAttempt,
+  requiredProviderCounts,
+} from "./required-provider-gate.mjs";
 
 // ═══════════════════════════════════════════════════════════════
 // Provider config loader (from OpenClaw registry)
@@ -24,8 +32,12 @@ import { join } from "node:path";
 
 const OC_DIR = join(homedir(), ".openclaw");
 
+function firstExistingPath(paths) {
+  return paths.find((candidate) => candidate && existsSync(candidate)) || null;
+}
+
 function loadProviderConfigs() {
-  const providers = { exa: null, tavily: null, firecrawl: null };
+  const providers = { exa: null, tavily: null, firecrawl: null, scrapling: null };
 
   try {
     const raw = readFileSync(join(OC_DIR, "openclaw.json"), "utf-8");
@@ -99,6 +111,20 @@ function loadProviderConfigs() {
     if (tavilyKey) providers.tavily = { name: "tavily", enabled: true, apiKey: tavilyKey, maxResults: 5, timeoutSeconds: 30, baseUrl: null };
     if (fcKey) providers.firecrawl = { name: "firecrawl", enabled: true, apiKey: fcKey, maxResults: 5, timeoutSeconds: 30, baseUrl: null };
   }
+
+  const scraplingPythonBin = process.env.SCRAPLING_PYTHON_BIN || firstExistingPath([
+    join(OC_DIR, "scrapling-venv", "bin", "python"),
+    "/mnt/d/APP/scrapling/Scrapling-main/.venv/bin/python",
+    "/home/linziyao/work/AAAconveyor_crm/.venv-scrapling/bin/python",
+  ]) || "python3";
+  const scraplingScript = process.env.SCRAPLING_FETCH_SCRIPT || "/home/linziyao/work/AAAconveyor_crm/scripts/scrapling_local_fetch.py";
+  providers.scrapling = {
+    name: "scrapling",
+    enabled: existsSync(scraplingScript),
+    pythonBin: scraplingPythonBin,
+    scriptPath: scraplingScript,
+    timeoutSeconds: 15,
+  };
 
   return providers;
 }
@@ -175,6 +201,77 @@ async function firecrawlExtract(url, cfg) {
   };
 }
 
+async function firecrawlSearch(query, maxResults, cfg) {
+  const apiKey = cfg?.apiKey || process.env.FIRECRAWL_API_KEY;
+  if (!apiKey) throw new Error("firecrawl:no_api_key");
+
+  const response = await fetch("https://api.firecrawl.dev/v1/search", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "Authorization": `Bearer ${apiKey}` },
+    body: JSON.stringify({
+      query,
+      limit: maxResults,
+      scrapeOptions: { formats: ["markdown"] },
+    }),
+    signal: AbortSignal.timeout((cfg?.timeoutSeconds || 30) * 1000),
+  });
+
+  if (!response.ok) throw new Error(`Firecrawl Search HTTP ${response.status}`);
+  const data = await response.json();
+  return (data?.data || data?.results || []).map((hit) => normalizeHit({
+    title: hit.title || hit.metadata?.title,
+    url: hit.url,
+    text: hit.markdown || hit.description || hit.content,
+    publishedDate: hit.publishedAt,
+  }, query, "firecrawl_search"));
+}
+
+async function nodeFetchPage(url, timeoutMs = 5000) {
+  const response = await fetch(url, {
+    method: "GET",
+    headers: { "User-Agent": "OpenClaw provider-gate dry-run/1.0" },
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+  const text = await response.text();
+  return { status: response.status, ok: response.ok, contentLength: text.length, text: text.slice(0, 1200) };
+}
+
+function scraplingFetch(url, cfg) {
+  const pythonBin = cfg?.pythonBin || "python3";
+  const scriptPath = cfg?.scriptPath || "/home/linziyao/work/AAAconveyor_crm/scripts/scrapling_local_fetch.py";
+  if (!existsSync(scriptPath)) {
+    return Promise.reject(new Error("scrapling:script_missing"));
+  }
+  return new Promise((resolve, reject) => {
+    execFile(
+      pythonBin,
+      [scriptPath, url, String((cfg?.timeoutSeconds || 15) * 1000)],
+      { timeout: ((cfg?.timeoutSeconds || 15) + 5) * 1000, maxBuffer: 5 * 1024 * 1024 },
+      (error, stdout, stderr) => {
+        if (error) {
+          reject(new Error(`scrapling:${error.message}`));
+          return;
+        }
+        try {
+          const parsed = JSON.parse(stdout.trim());
+          if (parsed.error) {
+            reject(new Error(`scrapling:${parsed.error}`));
+            return;
+          }
+          resolve({
+            status: parsed.status,
+            title: parsed.title || "",
+            contentLength: (parsed.text || parsed.htmlSnippet || "").length,
+            text: parsed.text || "",
+          });
+        } catch {
+          reject(new Error(`scrapling:invalid_json:${stderr.slice(0, 120)}`));
+        }
+      },
+    );
+  });
+}
+
 // ═══════════════════════════════════════════════════════════════
 // Helpers
 // ═══════════════════════════════════════════════════════════════
@@ -240,11 +337,171 @@ function selectProviders(taskType) {
   }
 }
 
+async function executeMandatoryProviderDiscovery(req) {
+  const t0 = Date.now();
+  const telemetry = createMandatoryProviderTelemetry();
+  const maxResults = Math.min(req.maxResults || 3, 3);
+  const company = req.company || {};
+  const query = req.query || `${company.country || "South Africa"} quarry cement mining conveyor`;
+  const requestId = createHash("sha256").update(`mandatory:${query}:${Date.now()}`).digest("hex").slice(0, 16);
+  const candidateGroups = [];
+  const errors = [];
+
+  const exaCfg = PROVIDER_CFG.exa;
+  const exaAttempt = recordProviderAttempt(telemetry, "exa", "search", { requestCorrelationId: requestId });
+  try {
+    if (!exaCfg?.enabled) throw new Error("exa:not_configured");
+    const hits = await exaSearch(query, maxResults, exaCfg);
+    candidateGroups.push(hits);
+    exaAttempt.finish("success", { resultCount: hits.length, requestCorrelationId: requestId });
+  } catch (error) {
+    errors.push(`exa:${error.message}`);
+    exaAttempt.finish("failure", { errorCode: error.message, requestCorrelationId: requestId });
+  }
+
+  const tavilyCfg = PROVIDER_CFG.tavily;
+  const tavilyAttempt = recordProviderAttempt(telemetry, "tavily", "search", { requestCorrelationId: requestId });
+  try {
+    if (!tavilyCfg?.enabled) throw new Error("tavily:not_configured");
+    const hits = await tavilySearch(query, maxResults, tavilyCfg);
+    candidateGroups.push(hits);
+    tavilyAttempt.finish("success", { resultCount: hits.length, requestCorrelationId: requestId });
+  } catch (error) {
+    errors.push(`tavily:${error.message}`);
+    tavilyAttempt.finish("failure", { errorCode: error.message, requestCorrelationId: requestId });
+  }
+
+  const firecrawlCfg = PROVIDER_CFG.firecrawl;
+  const firecrawlSearchAttempt = recordProviderAttempt(telemetry, "firecrawl", "search", { requestCorrelationId: requestId });
+  try {
+    if (!firecrawlCfg?.enabled) throw new Error("firecrawl:not_configured");
+    const hits = await firecrawlSearch(query, maxResults, firecrawlCfg);
+    candidateGroups.push(hits);
+    firecrawlSearchAttempt.finish("success", { resultCount: hits.length, requestCorrelationId: requestId });
+  } catch (error) {
+    errors.push(`firecrawl_search:${error.message}`);
+    firecrawlSearchAttempt.finish("failure", { errorCode: error.message, requestCorrelationId: requestId });
+  }
+
+  const merged = mergeAndDedupeProviderCandidates(candidateGroups).slice(0, Math.min(req.candidateLimit || 10, 10));
+  const firstExtractUrl = merged.find((item) => item.sourceUrl)?.sourceUrl || req.extractUrl || "https://example.com/";
+
+  const firecrawlExtractAttempt = recordProviderAttempt(telemetry, "firecrawl", "scrape", { requestCorrelationId: requestId });
+  try {
+    if (!firecrawlCfg?.enabled) throw new Error("firecrawl:not_configured");
+    const extracted = await firecrawlExtract(firstExtractUrl, firecrawlCfg);
+    firecrawlExtractAttempt.finish("success", {
+      contentLength: extracted.contentExcerpt.length,
+      requestCorrelationId: requestId,
+    });
+  } catch (error) {
+    errors.push(`firecrawl_extract:${error.message}`);
+    firecrawlExtractAttempt.finish("failure", { errorCode: error.message, requestCorrelationId: requestId });
+  }
+
+  const scraplingCfg = PROVIDER_CFG.scrapling;
+  const scraplingAttempt = recordProviderAttempt(telemetry, "scrapling", "fetch", { requestCorrelationId: requestId });
+  try {
+    if (!scraplingCfg?.enabled) throw new Error("scrapling:not_configured");
+    const fetched = await scraplingFetch(firstExtractUrl, scraplingCfg);
+    scraplingAttempt.finish("success", {
+      contentLength: fetched.contentLength,
+      requestCorrelationId: requestId,
+    });
+  } catch (error) {
+    errors.push(`scrapling:${error.message}`);
+    scraplingAttempt.finish("failure", { errorCode: error.message, requestCorrelationId: requestId });
+  }
+
+  const nodeAttempt = recordProviderAttempt(telemetry, "node_fetch", "fetch", { requestCorrelationId: requestId });
+  try {
+    const fetched = await nodeFetchPage(firstExtractUrl);
+    nodeAttempt.finish(fetched.ok ? "success" : "failure", {
+      contentLength: fetched.contentLength,
+      errorCode: fetched.ok ? null : `HTTP_${fetched.status}`,
+      requestCorrelationId: requestId,
+    });
+  } catch (error) {
+    errors.push(`node_fetch:${error.message}`);
+    nodeAttempt.finish("failure", { errorCode: error.message, requestCorrelationId: requestId });
+  }
+
+  const gate = evaluateRequiredProviderGate(telemetry, {
+    qualifiedCustomers: merged.length,
+    queryPlanExecuted: true,
+    candidatesExhausted: true,
+  });
+  const counts = requiredProviderCounts(telemetry);
+  const artifactDir = req.artifactDir || null;
+  const artifactPath = artifactDir ? join(artifactDir, "openclaw-mandatory-provider-dry-run.json") : null;
+  const result = {
+    requestId,
+    taskType: req.taskType,
+    status: gate.requiredProviderGate === "PASS" ? "completed" : "blocked",
+    providerSelectionReason: "mandatory:exa+tavily+firecrawl_search+firecrawl_extract+scrapling",
+    queriesAttempted: [query],
+    results: merged,
+    errors,
+    providerTrace: telemetry.receipts,
+    providerGate: gate,
+    metrics: {
+      exaCalls: telemetry.exa.calls,
+      exaSuccesses: telemetry.exa.successes,
+      exaFailures: telemetry.exa.failures,
+      exaCandidatesContributed: telemetry.exa.candidatesContributed,
+      tavilyCalls: telemetry.tavily.calls,
+      tavilySuccesses: telemetry.tavily.successes,
+      tavilyFailures: telemetry.tavily.failures,
+      tavilyCandidatesContributed: telemetry.tavily.candidatesContributed,
+      firecrawlSearchCalls: telemetry.firecrawlSearch.calls,
+      firecrawlSearchSuccesses: telemetry.firecrawlSearch.successes,
+      firecrawlExtractCalls: telemetry.firecrawlExtract.calls,
+      firecrawlExtractSuccesses: telemetry.firecrawlExtract.successes,
+      firecrawlCandidatesContributed: telemetry.firecrawlSearch.candidatesContributed,
+      firecrawlPagesExtracted: telemetry.firecrawlExtract.pagesExtracted,
+      scraplingCalls: telemetry.scrapling.calls,
+      scraplingSuccesses: telemetry.scrapling.successes,
+      scraplingFailures: telemetry.scrapling.failures,
+      scraplingPagesFetched: telemetry.scrapling.pagesFetched,
+      nodeFetchCalls: telemetry.nodeFetch.calls,
+      nodeFetchSuccesses: telemetry.nodeFetch.successes,
+      nodeFetchFailures: telemetry.nodeFetch.failures,
+      candidatesFound: merged.length,
+      candidatesAfterDedupe: merged.length,
+      qualifiedCustomers: 0,
+      providerOnlyRecoveries: 0,
+      unresolvedWebsites: 0,
+      elapsedMs: Date.now() - t0,
+      ...counts,
+    },
+    safety: {
+      databaseWritten: false,
+      campaignCreated: false,
+      draftWritten: false,
+      researchProviderCalled: telemetry.receipts.length > 0,
+      mailProviderCalled: false,
+      emailSent: false,
+    },
+  };
+
+  if (artifactPath) {
+    mkdirSync(artifactDir, { recursive: true });
+    writeFileSync(artifactPath, JSON.stringify(result, null, 2));
+    result.artifactPath = artifactPath;
+  }
+
+  return result;
+}
+
 // ═══════════════════════════════════════════════════════════════
 // Main orchestrator
 // ═══════════════════════════════════════════════════════════════
 
 async function executeTask(req) {
+  if (req.requireMandatoryProviders === true || req.taskType === "customer_discovery_required_providers") {
+    return executeMandatoryProviderDiscovery(req);
+  }
+
   const maxResults = Math.min(req.maxResults || 5, 10);
   const providersAttempted = [];
   const providersSucceeded = [];
