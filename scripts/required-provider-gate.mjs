@@ -80,14 +80,36 @@ export function requiredProviderCounts(telemetry) {
   };
 }
 
+export function classifyTavilyStatus(errors = []) {
+  const text = errors.join("\n").toLowerCase();
+  if (!text) return "AVAILABLE";
+  if (/(quota|usage limit|rate limit|too many requests|exceeds your plan|http 432|http 429)/i.test(text)) {
+    return "QUOTA_DEGRADED";
+  }
+  if (/(unauthorized|invalid api key|http 401|http 403)/i.test(text)) {
+    return "AUTH_FAILURE";
+  }
+  if (/(not_configured|no_api_key)/i.test(text)) {
+    return "NOT_CONFIGURED";
+  }
+  return "RUNTIME_FAILURE";
+}
+
 export function evaluateRequiredProviderGate(telemetry, options = {}) {
-  const required = [
+  const tavilyErrors = telemetry.receipts
+    .filter((receipt) => receipt.provider === "tavily" && receipt.status !== "success")
+    .map((receipt) => receipt.errorCode || "");
+  const tavilyStatus = telemetry.tavily.successes > 0 ? "AVAILABLE" : classifyTavilyStatus(tavilyErrors);
+  const tavilyRequiredForGate = tavilyStatus !== "QUOTA_DEGRADED";
+  const nonTavilyRequired = [
     ["exa", telemetry.exa],
-    ["tavily", telemetry.tavily],
     ["firecrawl_search", telemetry.firecrawlSearch],
     ["firecrawl_extract", telemetry.firecrawlExtract],
     ["scrapling", telemetry.scrapling],
   ];
+  const required = tavilyRequiredForGate
+    ? [["exa", telemetry.exa], ["tavily", telemetry.tavily], ["firecrawl_search", telemetry.firecrawlSearch], ["firecrawl_extract", telemetry.firecrawlExtract], ["scrapling", telemetry.scrapling]]
+    : nonTavilyRequired;
   const missing = required.filter(([, entry]) => entry.calls === 0).map(([name]) => name);
   if (missing.length > 0) {
     return {
@@ -96,6 +118,8 @@ export function evaluateRequiredProviderGate(telemetry, options = {}) {
       terminalStatus: "PROVIDER_REQUIREMENT_INCOMPLETE",
       missingProviders: missing,
       complete: false,
+      tavilyStatus,
+      tavilyRequiredForGate,
     };
   }
 
@@ -107,6 +131,8 @@ export function evaluateRequiredProviderGate(telemetry, options = {}) {
       terminalStatus: "ALL_PROVIDERS_UNAVAILABLE",
       missingProviders: [],
       complete: false,
+      tavilyStatus,
+      tavilyRequiredForGate,
     };
   }
 
@@ -119,6 +145,21 @@ export function evaluateRequiredProviderGate(telemetry, options = {}) {
       missingProviders: [],
       failedProviders,
       complete: false,
+      tavilyStatus,
+      tavilyRequiredForGate,
+    };
+  }
+
+  if (tavilyStatus === "QUOTA_DEGRADED") {
+    return {
+      requiredProviderGate: "PASS_WITH_TAVILY_QUOTA_DEGRADED",
+      runAcceptance: "PASS_WITH_TAVILY_QUOTA_DEGRADED",
+      terminalStatus: "DISCOVERY_PROVIDER_GATE_PASSED",
+      missingProviders: [],
+      failedProviders: ["tavily"],
+      complete: true,
+      tavilyStatus,
+      tavilyRequiredForGate,
     };
   }
 
@@ -129,6 +170,8 @@ export function evaluateRequiredProviderGate(telemetry, options = {}) {
       terminalStatus: "NO_QUALIFIED_CUSTOMER_FOUND",
       missingProviders: [],
       complete: true,
+      tavilyStatus,
+      tavilyRequiredForGate,
     };
   }
 
@@ -138,6 +181,8 @@ export function evaluateRequiredProviderGate(telemetry, options = {}) {
     terminalStatus: "DISCOVERY_PROVIDER_GATE_PASSED",
     missingProviders: [],
     complete: true,
+    tavilyStatus,
+    tavilyRequiredForGate,
   };
 }
 

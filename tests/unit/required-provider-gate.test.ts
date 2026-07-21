@@ -57,6 +57,37 @@ describe("required provider gate", () => {
     expect(gate.runAcceptance).toBe("DEGRADED_PROVIDER_FAILURE");
   });
 
+  it("allows Tavily quota exhaustion without weakening Scrapling gate", () => {
+    const telemetry = passAllProviders();
+    telemetry.tavily = { calls: 1, successes: 0, failures: 1, candidatesContributed: 0 };
+    telemetry.receipts.push({
+      provider: "tavily",
+      operation: "search",
+      status: "failure",
+      errorCode: "Tavily HTTP 432: usage limit",
+    });
+
+    const gate = evaluateRequiredProviderGate(telemetry);
+    expect(gate.requiredProviderGate).toBe("PASS_WITH_TAVILY_QUOTA_DEGRADED");
+    expect(gate.runAcceptance).toBe("PASS_WITH_TAVILY_QUOTA_DEGRADED");
+    expect(gate.tavilyRequiredForGate).toBe(false);
+  });
+
+  it("does not treat Tavily auth failure as quota degradation", () => {
+    const telemetry = passAllProviders();
+    telemetry.tavily = { calls: 1, successes: 0, failures: 1, candidatesContributed: 0 };
+    telemetry.receipts.push({
+      provider: "tavily",
+      operation: "search",
+      status: "failure",
+      errorCode: "Tavily HTTP 401 unauthorized",
+    });
+
+    const gate = evaluateRequiredProviderGate(telemetry);
+    expect(gate.requiredProviderGate).toBe("FAIL");
+    expect(gate.runAcceptance).toBe("DEGRADED_PROVIDER_FAILURE");
+  });
+
   it("reports all providers unavailable separately from no customers", () => {
     const telemetry = createMandatoryProviderTelemetry();
     recordProviderAttempt(telemetry, "exa", "search").finish("failure", { errorCode: "network" });

@@ -14,7 +14,6 @@
  */
 
 import { createHash } from "node:crypto";
-import { execFile } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -25,6 +24,7 @@ import {
   recordProviderAttempt,
   requiredProviderCounts,
 } from "./required-provider-gate.mjs";
+import { runScraplingAdapter } from "./scrapling-adapter.mjs";
 
 // ═══════════════════════════════════════════════════════════════
 // Provider config loader (from OpenClaw registry)
@@ -120,8 +120,9 @@ function loadProviderConfigs() {
   const scraplingScript = process.env.SCRAPLING_FETCH_SCRIPT || "/home/linziyao/work/AAAconveyor_crm/scripts/scrapling_local_fetch.py";
   providers.scrapling = {
     name: "scrapling",
-    enabled: existsSync(scraplingScript),
+    enabled: existsSync(scraplingPythonBin) || scraplingPythonBin === "python3",
     pythonBin: scraplingPythonBin,
+    adapterPath: join(new URL(".", import.meta.url).pathname, "scrapling-adapter.mjs"),
     scriptPath: scraplingScript,
     timeoutSeconds: 15,
   };
@@ -236,40 +237,17 @@ async function nodeFetchPage(url, timeoutMs = 5000) {
   return { status: response.status, ok: response.ok, contentLength: text.length, text: text.slice(0, 1200) };
 }
 
-function scraplingFetch(url, cfg) {
-  const pythonBin = cfg?.pythonBin || "python3";
-  const scriptPath = cfg?.scriptPath || "/home/linziyao/work/AAAconveyor_crm/scripts/scrapling_local_fetch.py";
-  if (!existsSync(scriptPath)) {
-    return Promise.reject(new Error("scrapling:script_missing"));
-  }
-  return new Promise((resolve, reject) => {
-    execFile(
-      pythonBin,
-      [scriptPath, url, String((cfg?.timeoutSeconds || 15) * 1000)],
-      { timeout: ((cfg?.timeoutSeconds || 15) + 5) * 1000, maxBuffer: 5 * 1024 * 1024 },
-      (error, stdout, stderr) => {
-        if (error) {
-          reject(new Error(`scrapling:${error.message}`));
-          return;
-        }
-        try {
-          const parsed = JSON.parse(stdout.trim());
-          if (parsed.error) {
-            reject(new Error(`scrapling:${parsed.error}`));
-            return;
-          }
-          resolve({
-            status: parsed.status,
-            title: parsed.title || "",
-            contentLength: (parsed.text || parsed.htmlSnippet || "").length,
-            text: parsed.text || "",
-          });
-        } catch {
-          reject(new Error(`scrapling:invalid_json:${stderr.slice(0, 120)}`));
-        }
-      },
-    );
+async function scraplingFetch(url, cfg, requestId = null) {
+  const result = await runScraplingAdapter({
+    url,
+    operation: "fetch",
+    timeoutMs: (cfg?.timeoutSeconds || 15) * 1000,
+    requestId,
   });
+  if (!result.success) {
+    throw new Error(`${result.errorCode}:${result.errorMessage || "scrapling failed"}`);
+  }
+  return result;
 }
 
 // ═══════════════════════════════════════════════════════════════
@@ -403,7 +381,7 @@ async function executeMandatoryProviderDiscovery(req) {
   const scraplingAttempt = recordProviderAttempt(telemetry, "scrapling", "fetch", { requestCorrelationId: requestId });
   try {
     if (!scraplingCfg?.enabled) throw new Error("scrapling:not_configured");
-    const fetched = await scraplingFetch(firstExtractUrl, scraplingCfg);
+    const fetched = await scraplingFetch(firstExtractUrl, scraplingCfg, requestId);
     scraplingAttempt.finish("success", {
       contentLength: fetched.contentLength,
       requestCorrelationId: requestId,
