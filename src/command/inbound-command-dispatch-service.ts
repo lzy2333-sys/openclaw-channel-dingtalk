@@ -35,6 +35,10 @@ import {
   parseSessionCommand,
   validateSessionAlias,
 } from "../session-command-service";
+import {
+  isOutreachDraftGenerationRequest,
+  OPENCLAW_OUTREACH_DRAFT_GENERATION_DISABLED,
+} from "./outreach-draft-command-guard";
 import type { SessionPeerSourceKind } from "../session-peer-store";
 import type { DingTalkConfig, HandleDingTalkMessageParams, MessageContent } from "../types";
 
@@ -85,6 +89,11 @@ export async function handleInboundCommandDispatch(
     senderId: params.senderId,
     rawSenderId: params.data.senderId,
   });
+
+  if (isOutreachDraftGenerationRequest(params.extractedText)) {
+    await params.sendReply(OPENCLAW_OUTREACH_DRAFT_GENERATION_DISABLED);
+    return true;
+  }
 
   if (params.isDirect && parsedLearnCommand.scope === "whoami") {
     await params.sendReply(

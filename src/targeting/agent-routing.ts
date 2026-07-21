@@ -12,6 +12,10 @@ import { maybeResolveTextAlias } from "openclaw/plugin-sdk/command-auth";
 import { resolveAtAgents } from "./agent-name-matcher";
 import { resolveRobotCode } from "../config";
 import { parseLearnCommand } from "../learning-command-service";
+import {
+  isOutreachDraftGenerationRequest,
+  OPENCLAW_OUTREACH_DRAFT_GENERATION_DISABLED,
+} from "../command/outreach-draft-command-guard";
 import { getDingTalkRuntime } from "../runtime";
 import { sendBySession } from "../send-service";
 import type { AgentNameMatch, DingTalkConfig, DingTalkInboundMessage, HandleDingTalkMessageParams, Logger, MessageContent } from "../types";
@@ -103,6 +107,14 @@ export async function resolveSubAgentRoute(params: {
   // Strip leading @mention tokens first since DM text may look like "@Agent /new".
   const textWithoutMentions = textForCommandCheck.replace(/^(?:@\S+\s+)*/u, "").trim();
   const isSlashCommand = maybeResolveTextAlias(textWithoutMentions, cfg) !== null;
+
+  if (isOutreachDraftGenerationRequest(textWithoutMentions || textForCommandCheck)) {
+    const sendOptions = isGroup ? { atUserId: senderId, log } : { log };
+    await sendBySession(dingtalkConfig, sessionWebhook, OPENCLAW_OUTREACH_DRAFT_GENERATION_DISABLED, {
+      ...sendOptions,
+    });
+    return { matchedAgents: [] };
+  }
 
   if (
     atMentions.length === 0 ||

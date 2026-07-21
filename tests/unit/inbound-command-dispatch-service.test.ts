@@ -77,6 +77,17 @@ describe("inbound-command-dispatch-service", () => {
     expect(sendReply.mock.calls[0]?.[0]).toContain("owner-test-id");
   });
 
+  it("blocks outreach draft generation commands before agent routing", async () => {
+    const { params, sendReply } = buildParams({
+      extractedText: "请为 Pioneer Cement 写一封开发信",
+    });
+
+    await expect(handleInboundCommandDispatch(params)).resolves.toBe(true);
+
+    expect(sendReply).toHaveBeenCalledTimes(1);
+    expect(sendReply.mock.calls[0]?.[0]).toBe("OUTREACH_DRAFT_GENERATION_DISABLED_PENDING_OPENAI_SETUP");
+  });
+
   it("writes session alias override for owner command", async () => {
     const { params, sendReply } = buildParams({
       extractedText: "/session-alias set shared-dev",
