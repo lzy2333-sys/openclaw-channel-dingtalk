@@ -17,6 +17,7 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import {
   createMandatoryProviderTelemetry,
   evaluateRequiredProviderGate,
@@ -136,7 +137,7 @@ const PROVIDER_CFG = loadProviderConfigs();
 // Provider implementations (thin wrappers around OpenClaw plugins)
 // ═══════════════════════════════════════════════════════════════
 
-async function exaSearch(query, maxResults, cfg) {
+export async function exaSearch(query, maxResults, cfg = PROVIDER_CFG.exa) {
   const apiKey = cfg?.apiKey || process.env.EXA_API_KEY;
   if (!apiKey) throw new Error("exa:no_api_key");
 
@@ -180,7 +181,7 @@ async function tavilySearch(query, maxResults, cfg) {
   }, query, "tavily"));
 }
 
-async function firecrawlExtract(url, cfg) {
+export async function firecrawlExtract(url, cfg = PROVIDER_CFG.firecrawl) {
   const apiKey = cfg?.apiKey || process.env.FIRECRAWL_API_KEY;
   if (!apiKey) throw new Error("firecrawl:no_api_key");
 
@@ -237,7 +238,7 @@ async function nodeFetchPage(url, timeoutMs = 5000) {
   return { status: response.status, ok: response.ok, contentLength: text.length, text: text.slice(0, 1200) };
 }
 
-async function scraplingFetch(url, cfg, requestId = null) {
+export async function scraplingFetch(url, cfg = PROVIDER_CFG.scrapling, requestId = null) {
   const result = await runScraplingAdapter({
     url,
     operation: "fetch",
@@ -248,6 +249,33 @@ async function scraplingFetch(url, cfg, requestId = null) {
     throw new Error(`${result.errorCode}:${result.errorMessage || "scrapling failed"}`);
   }
   return result;
+}
+
+export function researchProviderConfigurationStatus() {
+  return {
+    scrapling: Boolean(PROVIDER_CFG.scrapling?.enabled),
+    exa: Boolean(PROVIDER_CFG.exa?.enabled && PROVIDER_CFG.exa?.apiKey),
+    firecrawl: Boolean(PROVIDER_CFG.firecrawl?.enabled && PROVIDER_CFG.firecrawl?.apiKey),
+  };
+}
+
+export async function fetchResearchUrlWithExa(url, timeoutMs = 15000) {
+  const cfg = { ...PROVIDER_CFG.exa, timeoutSeconds: Math.max(1, Math.ceil(timeoutMs / 1000)) };
+  const parsed = new URL(url);
+  const hits = await exaSearch(`site:${parsed.hostname} "${parsed.pathname || "/"}"`, 3, cfg);
+  const normalized = url.replace(/\/+$/, "").toLowerCase();
+  const selected = hits.find((hit) => String(hit.sourceUrl || "").replace(/\/+$/, "").toLowerCase() === normalized)
+    || hits.find((hit) => {
+      try { return new URL(hit.sourceUrl).hostname.replace(/^www\./, "") === parsed.hostname.replace(/^www\./, ""); } catch { return false; }
+    })
+    || null;
+  if (!selected) throw new Error("EXA_NO_CONTENT_FOR_URL");
+  return selected;
+}
+
+export async function fetchResearchUrlWithFirecrawl(url, timeoutMs = 30000) {
+  const cfg = { ...PROVIDER_CFG.firecrawl, timeoutSeconds: Math.max(1, Math.ceil(timeoutMs / 1000)) };
+  return firecrawlExtract(url, cfg);
 }
 
 // ═══════════════════════════════════════════════════════════════
@@ -839,7 +867,9 @@ async function main() {
   process.stdout.write(JSON.stringify(result));
 }
 
-main().catch((e) => {
-  process.stderr.write(JSON.stringify({ error: e.message }));
-  process.exit(1);
-});
+if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
+  main().catch((e) => {
+    process.stderr.write(JSON.stringify({ error: e.message }));
+    process.exit(1);
+  });
+}
