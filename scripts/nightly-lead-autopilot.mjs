@@ -5,8 +5,35 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import { execSync } from "node:child_process";
+import { createHash } from "node:crypto";
 
 const REVIEW_QUEUE_DIR = "/home/linziyao/.openclaw/review-queue";
+const CRM_ROOT = process.env.AAA_CONVEYOR_CRM_ROOT || "/home/linziyao/work/AAAconveyor_crm";
+async function loadCrmFirecrawlEnv() {
+  for (const file of [".env.firecrawl.local", ".env.local", ".env"]) {
+    const envPath = path.join(CRM_ROOT, file);
+    try {
+      const text = await fs.readFile(envPath, "utf8");
+      for (const rawLine of text.split(/\r?\n/)) {
+        const line = rawLine.trim();
+        if (!line || line.startsWith("#")) continue;
+        const index = line.indexOf("=");
+        if (index <= 0) continue;
+        const key = line.slice(0, index).trim();
+        let value = line.slice(index + 1).trim();
+        if ((value.startsWith("\"") && value.endsWith("\"")) || (value.startsWith("'") && value.endsWith("'"))) value = value.slice(1, -1);
+        if (process.env[key] === undefined || process.env[key] === "") process.env[key] = value;
+      }
+    } catch {}
+  }
+  const apiKey = process.env.FIRECRAWL_API_KEY || "";
+  return {
+    FIRECRAWL_CONFIG_LOADED: Boolean(apiKey),
+    FIRECRAWL_KEY_PRESENT: Boolean(apiKey),
+    FIRECRAWL_KEY_FINGERPRINT: apiKey ? createHash("sha256").update(apiKey).digest("hex").slice(0, 12) : "NOT_AVAILABLE",
+    FIRECRAWL_BASE_URL: (process.env.FIRECRAWL_API_URL || "https://api.firecrawl.dev").replace(/\/+$/u, ""),
+  };
+}
 const LOG_DIR = "/home/linziyao/.openclaw/logs/nightly-lead-autopilot";
 const STATE_DIR = "/home/linziyao/.openclaw/runtime/nightly-lead-autopilot";
 const SCRIPT_DIR = "/home/linziyao/.openclaw/extensions/dingtalk-src";
@@ -249,7 +276,25 @@ async function latestSummary(){
 }
 
 async function main(){
-  const argv=process.argv.slice(2);if(argv.includes("--latest-summary")){await latestSummary();return;}
+  const firecrawlRuntime = await loadCrmFirecrawlEnv();
+  const argv=process.argv.slice(2);
+  if (argv.includes("--runtime-preflight")) {
+    console.log(JSON.stringify({
+      SCHEDULED_DISCOVERY_RUNTIME_BOOTSTRAPPED: true,
+      CRM_ROOT_RESOLVED: CRM_ROOT,
+      ...firecrawlRuntime,
+      EXTERNAL_PROVIDER_REQUESTS: 0,
+      DISCOVERY_COMPANIES_CREATED: 0,
+      CRM_WRITES: 0,
+      EMAILS_SENT: 0,
+    }, null, 2));
+    return;
+  }
+  console.error(`FIRECRAWL_CONFIG_LOADED=${firecrawlRuntime.FIRECRAWL_CONFIG_LOADED}`);
+  console.error(`FIRECRAWL_KEY_PRESENT=${firecrawlRuntime.FIRECRAWL_KEY_PRESENT}`);
+  console.error(`FIRECRAWL_KEY_FINGERPRINT=${firecrawlRuntime.FIRECRAWL_KEY_FINGERPRINT}`);
+  console.error(`FIRECRAWL_BASE_URL=${firecrawlRuntime.FIRECRAWL_BASE_URL}`);
+  if(argv.includes("--latest-summary")){await latestSummary();return;}
   const args=parseArgs(argv);
   // Resolve market from country
   const resolvedMarket = countryToMarket(args.country);

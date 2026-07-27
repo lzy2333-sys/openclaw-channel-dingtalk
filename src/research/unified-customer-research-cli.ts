@@ -1,10 +1,8 @@
 #!/usr/bin/env node
 
 import { fileURLToPath } from "node:url";
-import {
-  runUnifiedCustomerResearch,
-  type UnifiedCustomerResearchRequest,
-} from "./unified-customer-research.js";
+import { loadCrmFirecrawlRuntime } from "./crm-firecrawl-runtime.js";
+import type { UnifiedCustomerResearchRequest } from "./unified-customer-research.js";
 
 async function readStdin(): Promise<string> {
   const chunks: Buffer[] = [];
@@ -15,11 +13,13 @@ async function readStdin(): Promise<string> {
 }
 
 export async function runUnifiedCustomerResearchCli(): Promise<void> {
+  loadCrmFirecrawlRuntime();
   const raw = await readStdin();
   if (!raw) {
     throw new Error("UNIFIED_CUSTOMER_RESEARCH_INPUT_REQUIRED");
   }
   const request = JSON.parse(raw) as UnifiedCustomerResearchRequest;
+  const { runUnifiedCustomerResearch } = await import("./unified-customer-research.js");
   const result = await runUnifiedCustomerResearch(request);
   process.stdout.write(JSON.stringify(result));
 }

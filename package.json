@@ -41,6 +41,7 @@
     "docs:build": "vitepress build docs",
     "docs:preview": "vitepress preview docs --host 127.0.0.1 --port 4173",
     "monitor:stream": "node scripts/dingtalk-stream-monitor.mjs",
+    "discovery:delegated-runtime:preflight": "AAA_CONVEYOR_CRM_ROOT=${AAA_CONVEYOR_CRM_ROOT:-/home/linziyao/work/AAAconveyor_crm} /home/linziyao/work/AAAconveyor_crm/node_modules/.bin/tsx scripts/discovery-delegated-runtime-preflight.mjs",
     "test": "vitest run",
     "test:coverage": "vitest run --coverage",
     "type-check": "tsc -p tsconfig.json"
